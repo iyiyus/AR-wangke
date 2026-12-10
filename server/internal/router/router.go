@@ -25,6 +25,9 @@ func Setup(r *gin.Engine) {
 
 	// 开放 API（兼容原 PHP）
 	r.Any("/open/api", handler.OpenAPI)
+	// 对外二级源台 API（盖章/打卡/病例）
+	r.Any("/api/partner.php", handler.PartnerAPI)
+	r.Any("/open/partner", handler.PartnerAPI)
 	// 兼容原 PHP 根路径 api.php 与二套 API /api/index.php、联盟 /lmapi.php
 	r.Any("/api.php", handler.OpenAPI)
 	r.Any("/api/index.php", handler.API2)

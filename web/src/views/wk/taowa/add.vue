@@ -37,8 +37,9 @@
       <ElInput v-model="search" placeholder="搜索公司" clearable size="small" style="width: 280px" class="mb-3">
         <template #prefix><ElIcon><Search /></ElIcon></template>
       </ElInput>
-      <div class="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-4 gap-2 max-h-72 overflow-auto">
-        <div v-if="!filteredCompanies.length" class="col-span-full p-6 text-center text-g-500">无匹配公司</div>
+      <div v-loading="companiesLoading" element-loading-text="拉取中..."
+        class="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-4 gap-2 max-h-72 overflow-auto" style="min-height: 180px">
+        <div v-if="!companiesLoading && !filteredCompanies.length" class="col-span-full p-6 text-center text-g-500">无匹配公司</div>
         <div v-for="c in filteredCompanies" :key="c.name"
           class="px-3 py-2 cursor-pointer rounded-md border border-g-300 duration-200 hover:border-theme hover:bg-theme/5"
           :class="{ '!border-theme bg-theme/10': form.companyName === c.name }"
@@ -160,6 +161,7 @@
   const userInfo = ref<Partial<Api.Auth.UserInfo>>({})
   const configured = ref(false)
   const companies = ref<any[]>([])
+  const companiesLoading = ref(false)
   const search = ref('')
   const form = ref({ companyName: '', name: '', phone: '', address: '', remark: '' })
   const currentCompany = ref<any>(null)
@@ -181,11 +183,9 @@
   })
 
   const totalFee = computed(() => {
-    let total = 0
-    for (const i of checkedSpecs.value) {
-      total += parseFloat(specList.value[i]?.price || '0') * multiple.value
-    }
-    return total.toFixed(2)
+    // 新版源台：价格在公司上，规格只是选项，不单独计价
+    const unit = parseFloat(currentCompany.value?.price || '0')
+    return (unit * multiple.value).toFixed(2)
   })
 
   const selectCompany = (c: any) => {
@@ -280,7 +280,8 @@
         address: form.value.address,
         remark: form.value.remark,
         data,
-        fileName: fileName.value
+        fileName: fileName.value,
+        unitPrice: parseFloat(currentCompany.value?.price || '0')
       })
       ElMessage.success(res?.msg || '下单成功')
       checkedSpecs.value = []
@@ -296,11 +297,13 @@
   }
 
   onMounted(async () => {
+    companiesLoading.value = true
     try {
       const [info, companiesData]: any[] = await Promise.all([getUserInfo(), getTaowaCompanies()])
       userInfo.value = info
       companies.value = companiesData?.companies || []
       configured.value = companiesData?.configured !== false
     } catch (e) { /* 未配置时静默 */ }
+    finally { companiesLoading.value = false }
   })
 </script>

@@ -113,10 +113,10 @@
         <ElTabPane label="实习助手对接">
           <ElForm :model="conf" label-width="170px" class="max-w-2xl">
             <ElAlert type="info" :closable="false" class="!mb-4"
-              title="盖章/病历对接（taowa）。填写源台地址、UID、KEY 与平台 ID 后即可下单测试。" />
-            <ElFormItem label="对接平台地址"><ElInput v-model="conf.taowa_url" placeholder="https://www.sxzsjk.top" /></ElFormItem>
-            <ElFormItem label="源台 UID"><ElInput v-model="conf.taowa_uid" placeholder="你的UID" /></ElFormItem>
-            <ElFormItem label="源台 KEY"><ElInput v-model="conf.taowa_key" placeholder="你的KEY" /></ElFormItem>
+              title="盖章/病历对接（taowa）。填写源台地址与源台登录账号、密码后，点“一键同步”拉取公司与模板。" />
+            <ElFormItem label="对接平台地址"><ElInput v-model="conf.taowa_url" placeholder="https://qywk.top" /></ElFormItem>
+            <ElFormItem label="源台登录账号"><ElInput v-model="conf.taowa_user" placeholder="源台登录账号（如 QQ 邮箱）" /></ElFormItem>
+            <ElFormItem label="源台登录密码"><ElInput v-model="conf.taowa_pass" type="password" show-password placeholder="源台登录密码" /></ElFormItem>
             <ElFormItem label="盖章价格倍数"><ElInput v-model="conf.taowa_jg" placeholder="2" /></ElFormItem>
             <ElFormItem label="盖章分类 ID"><ElInput v-model="conf.taowa_fenlei" placeholder="填本系统分类管理里的ID" /></ElFormItem>
             <ElFormItem label="盖章平台 ID"><ElInput v-model="conf.taowa_hid" placeholder="填货源管理里的ID（如1）" /></ElFormItem>
@@ -127,7 +127,7 @@
             <ElFormItem label="源台改价乘数"><ElInput v-model="conf.taowa_newdanjia" placeholder="1.08" /></ElFormItem>
             <ElFormItem label=" ">
               <ElButton type="primary" :loading="syncing" @click="handleSync">一键同步分类和商品</ElButton>
-              <span class="text-g-500 text-sm ml-3">从源台拉取公司/病历模板，自动创建本地分类和商品，并回填上方ID</span>
+              <span class="text-g-500 text-sm ml-3">校验源台连通并创建本地分类、回填上方ID；公司与模板不落库，下单时实时从源台拉取（价格随时生效）</span>
             </ElFormItem>
           </ElForm>
         </ElTabPane>
@@ -139,9 +139,10 @@
             <ElFormItem label="源台账号"><ElInput v-model="conf.daka_admin" placeholder="您的TaiShan账号" /></ElFormItem>
             <ElFormItem label="源台 Token"><ElInput v-model="conf.daka_token" placeholder="您的token" /></ElFormItem>
             <ElFormItem label="版本号"><ElInput v-model="conf.daka_ts_version" placeholder="260901" /></ElFormItem>
-            <ElFormItem label="源台地址(JSON数组)">
-              <ElInput v-model="conf.daka_url_list" type="textarea" :rows="3"
-                placeholder='["http://location.copilotai.top:4007/copilot/","http://82.156.247.209:4007/copilot/","http://location.tspost.top:4007/copilot/"]' />
+            <ElFormItem label="源台地址">
+              <ElInput v-model="dakaUrlsText" type="textarea" :rows="4"
+                placeholder="每行一个地址，例如：&#10;http://location.copilotai.top:4007/copilot/&#10;http://82.156.247.209:4007/copilot/" />
+              <div class="text-g-500 text-xs mt-1">每行填一个源台地址，保存时自动转换格式。多个地址会依次尝试，用于故障切换。</div>
             </ElFormItem>
             <ElFormItem label="删单是否退款">
               <ElSelect v-model="conf.daka_del_return" style="width: 120px">
@@ -176,10 +177,28 @@
   const saving = ref(false)
   const syncing = ref(false)
   const conf = ref<Record<string, string>>({})
+  // 源台地址：界面上按“每行一个”编辑，保存时转回 JSON 数组字符串
+  const dakaUrlsText = ref('')
+
+  // JSON 数组字符串 -> 多行文本（兼容旧数据：已是纯文本则原样显示）
+  const urlsJsonToText = (raw: string): string => {
+    if (!raw) return ''
+    try {
+      const arr = JSON.parse(raw)
+      if (Array.isArray(arr)) return arr.filter(u => typeof u === 'string' && u.trim()).join('\n')
+    } catch { /* 非 JSON，按纯文本处理 */ }
+    return raw
+  }
+  // 多行文本 -> JSON 数组字符串（过滤空行、去掉首尾空格）
+  const urlsTextToJson = (text: string): string => {
+    const arr = text.split(/\r?\n/).map(u => u.trim()).filter(Boolean)
+    return JSON.stringify(arr)
+  }
 
   const handleSave = async () => {
     saving.value = true
     try {
+      conf.value.daka_url_list = urlsTextToJson(dakaUrlsText.value)
       await saveAdminConfig(conf.value)
       ElMessage.success('保存成功')
     } finally { saving.value = false }
@@ -192,6 +211,7 @@
       const d = res?.data || {}
       ElMessage.success(`同步完成：盖章分类ID=${d.gz_fenlei_id||'-'}，新增商品${d.gz_count||0}个；病历分类ID=${d.bl_fenlei_id||'-'}，新增商品${d.bl_count||0}个`)
       conf.value = await getAdminConfig()
+      dakaUrlsText.value = urlsJsonToText(conf.value.daka_url_list || '')
     } catch (e: any) {
       ElMessage.error(e?.message || '同步失败')
     } finally { syncing.value = false }
@@ -199,7 +219,10 @@
 
   onMounted(async () => {
     loading.value = true
-    try { conf.value = await getAdminConfig() }
+    try {
+      conf.value = await getAdminConfig()
+      dakaUrlsText.value = urlsJsonToText(conf.value.daka_url_list || '')
+    }
     finally { loading.value = false }
   })
 </script>

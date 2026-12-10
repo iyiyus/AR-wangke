@@ -1,14 +1,15 @@
 package handler
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"io"
 	"math"
 	"net/http"
-	"net/url"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/gin-gonic/gin"
@@ -19,22 +20,27 @@ import (
 )
 
 /* ============================================================
- * taowa 盖章/病历对接（对应 PHP 对接包 sxzsapi.php / sxzsconfig.php）
+ * taowa 盖章/病历对接（新版 qywk.top /api/v1 REST 协议）
+ * 源台已从旧 erkaiapi（sxzstwapi.php?act=xxx + uid/key）升级为
+ * 新版 REST：先 POST /api/v1/auth/login {user,pass} 拿 Bearer token，
+ * 再调 /api/v1/sxzs/* 系列接口（companies/templates/specs/add/addbl/...）。
+ *
  * 配置项（config 表，管理员在系统设置填写）：
- *   taowa_url       对接平台地址（erkaiapi_url，默认 https://www.sxzsjk.top）
- *   taowa_uid       你的 UID（erkaiapi 账号）
- *   taowa_key       你的 KEY（erkaiapi 密钥）
+ *   taowa_url       对接平台地址（默认 https://qywk.top）
+ *   taowa_user      源台登录账号（如 QQ 邮箱）
+ *   taowa_pass      源台登录密码
+ *   taowa_uid       你的 UID（仅展示兼容，新版登录不用）
+ *   taowa_key       你的 KEY（仅展示兼容，新版登录不用）
  *   taowa_jg        盖章价格倍数（默认 2）
- *   taowa_fenlei    盖章分类 ID（源台分类设置里查看）
+ *   taowa_fenlei    盖章分类 ID
  *   taowa_hid       盖章平台 ID
  *   taowa_bljg      病历价格倍数（默认 2）
- *   taowa_blfenlei  病历分类 ID（源台分类设置里查看）
+ *   taowa_blfenlei  病历分类 ID
  *   taowa_blhid     病历平台 ID
  *   taowa_danjia    源台价格乘数（默认 1.05）
  *   taowa_newdanjia 源台改价乘数（默认 1.08）
- * 说明：公司/模板/规格/配送/物流等查询走源台公开接口；
- *       下单走 erkaiapi 协议（act=add/addbl，带 uid/key），
- *       同时本地记录订单（order 表 kcid=gz/bl）并扣费。
+ * 说明：本文件对外暴露的 /api/taowa/* 接口签名保持不变，
+ *       仅内部改走新版 REST，兼容旧前端。
  * ============================================================ */
 
 func taowaConf(key, def string) string {
@@ -46,65 +52,268 @@ func taowaConf(key, def string) string {
 }
 
 func taowaBase() string {
-	u := taowaConf("taowa_url", "https://www.sxzsjk.top")
+	u := taowaConf("taowa_url", "https://qywk.top")
 	return strings.TrimRight(u, "/")
 }
 
-// taowaCredsReady 是否已填写源台凭证
+// taowaCredsReady 是否已填写源台登录账号/密码（新版协议）
 func taowaCredsReady() bool {
-	uid := taowaConf("taowa_uid", "")
-	key := taowaConf("taowa_key", "")
-	return uid != "" && key != "" && uid != "你的UID" && key != "你的KEY"
+	user := taowaConf("taowa_user", "")
+	pass := taowaConf("taowa_pass", "")
+	return user != "" && pass != "" && user != "你的账号" && pass != "你的密码"
 }
 
-// taowaProxy 调源台 erkaiapi：POST form {base}/sxzstwapi.php?act=xxx {uid,key,...}
-func taowaProxy(act string, params gin.H) gin.H {
-	if !taowaCredsReady() {
-		return gin.H{"code": 1, "msg": "未配置对接账号，请在系统设置中填写UID与KEY"}
-	}
-	form := url.Values{}
-	form.Set("uid", taowaConf("taowa_uid", ""))
-	form.Set("key", taowaConf("taowa_key", ""))
-	for k, v := range params {
-		form.Set(k, fmt.Sprintf("%v", v))
-	}
-	target := taowaBase() + "/sxzstwapi.php?act=" + url.QueryEscape(act)
-	client := &http.Client{Timeout: 60 * time.Second}
-	req, err := http.NewRequest("POST", target, strings.NewReader(form.Encode()))
+// ---------- 新版 REST：登录换 token + 缓存 ----------
+var (
+	taowaTokenMu     sync.Mutex
+	taowaTokenValue  string
+	taowaTokenExpire time.Time
+)
+
+// taowaLogin 调 /api/v1/auth/login 获取 token
+func taowaLogin() (string, error) {
+	payload, _ := json.Marshal(gin.H{
+		"user": taowaConf("taowa_user", ""),
+		"pass": taowaConf("taowa_pass", ""),
+	})
+	target := taowaBase() + "/api/v1/auth/login"
+	client := &http.Client{Timeout: 30 * time.Second}
+	req, err := http.NewRequest("POST", target, bytes.NewReader(payload))
 	if err != nil {
-		return gin.H{"code": 1, "msg": "请求构造失败"}
+		return "", err
 	}
-	req.Header.Set("Content-Type", "application/x-www-form-urlencoded;charset=UTF-8")
+	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("User-Agent", "Mozilla/5.0")
 	resp, err := client.Do(req)
 	if err != nil {
-		return gin.H{"code": 1, "msg": "源台连接失败"}
+		return "", err
 	}
 	defer resp.Body.Close()
-	respBody, _ := io.ReadAll(resp.Body)
-	var out gin.H
-	if json.Unmarshal(respBody, &out) != nil {
-		return gin.H{"code": 1, "msg": "源台响应异常"}
+	body, _ := io.ReadAll(resp.Body)
+	var out struct {
+		Code int    `json:"code"`
+		Msg  string `json:"msg"`
+		Data struct {
+			Token string `json:"token"`
+		} `json:"data"`
 	}
-	return out
+	if json.Unmarshal(body, &out) != nil || out.Code != 1 || out.Data.Token == "" {
+		return "", fmt.Errorf("源台登录失败: %s", out.Msg)
+	}
+	return out.Data.Token, nil
 }
 
-// taowaPublicGet 源台公开 GET 接口（class.php / bl.php / jg.php / sf.php / chaxun.php / gonggao.php）
-func taowaPublicGet(path string, query string) ([]byte, error) {
-	url := path
-	if !strings.HasPrefix(url, "http") {
-		url = taowaBase() + path
+// taowaGetToken 取 token（缓存 1 小时，过期/失效自动重登）
+func taowaGetToken(force bool) (string, error) {
+	taowaTokenMu.Lock()
+	defer taowaTokenMu.Unlock()
+	if !force && taowaTokenValue != "" && time.Now().Before(taowaTokenExpire) {
+		return taowaTokenValue, nil
 	}
-	if query != "" {
-		url += "?" + query
+	tok, err := taowaLogin()
+	if err != nil {
+		return "", err
 	}
-	client := &http.Client{Timeout: 30 * time.Second}
-	resp, err := client.Get(url)
+	taowaTokenValue = tok
+	taowaTokenExpire = time.Now().Add(time.Hour)
+	return tok, nil
+}
+
+// taowaCall 调新版 /api/v1 接口；method=GET/POST，body 为 JSON 对象；返回解析后的 gin.H
+func taowaCall(method, path string, body interface{}, retry bool) (gin.H, error) {
+	tok, err := taowaGetToken(false)
+	if err != nil {
+		return nil, err
+	}
+	var payload []byte
+	if body != nil {
+		payload, _ = json.Marshal(body)
+	}
+	doRequest := func(token string) (*http.Response, error) {
+		var reader io.Reader
+		if payload != nil {
+			reader = bytes.NewReader(payload)
+		}
+		req, e := http.NewRequest(method, taowaBase()+path, reader)
+		if e != nil {
+			return nil, e
+		}
+		req.Header.Set("Authorization", "Bearer "+token)
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("User-Agent", "Mozilla/5.0")
+		return (&http.Client{Timeout: 60 * time.Second}).Do(req)
+	}
+	resp, err := doRequest(tok)
 	if err != nil {
 		return nil, err
 	}
 	defer resp.Body.Close()
-	return io.ReadAll(resp.Body)
+	respBody, _ := io.ReadAll(resp.Body)
+	// 401/未登录 -> 强制刷新 token 重试一次
+	var peek gin.H
+	if json.Unmarshal(respBody, &peek) == nil {
+		if code, _ := peek["code"].(float64); code == -10 && retry {
+			resp.Body.Close()
+			if _, e := taowaGetToken(true); e != nil {
+				return nil, e
+			}
+			return taowaCall(method, path, body, false)
+		}
+	}
+	var out gin.H
+	if json.Unmarshal(respBody, &out) != nil {
+		return nil, fmt.Errorf("源台响应异常")
+	}
+	return out, nil
+}
+
+// taowaProxy 兼容旧调用名：把 act 映射到新版 /api/v1/sxzs/* 接口
+// 返回值统一为 gin.H{code,msg,data}，与旧 taowaBody 逻辑兼容
+func taowaProxy(act string, params gin.H) gin.H {
+	if !taowaCredsReady() {
+		return gin.H{"code": 1, "msg": "未配置源台登录账号，请在系统设置中填写账号与密码"}
+	}
+	var path, method string
+	var body interface{}
+	switch act {
+	case "sxgetclass": // 盖章公司列表
+		path, method = "/api/v1/sxzs/companies", "GET"
+	case "getclassbl": // 病历模板列表
+		path, method = "/api/v1/sxzs/templates", "GET"
+	case "getxuanx": // 规格查询
+		path, method, body = "/api/v1/sxzs/specs", "POST", gin.H{
+			"companyName": params["companyName"],
+			"userinfo":    params["userinfo"],
+		}
+	case "add": // 盖章下单
+		path, method = "/api/v1/sxzs/add", "POST"
+		body = taowaBuildAddBody(params)
+	case "addbl": // 病历下单
+		path, method = "/api/v1/sxzs/addbl", "POST"
+		body = taowaBuildAddBLBody(params)
+	default:
+		return gin.H{"code": 1, "msg": "暂不支持的对接操作: " + act}
+	}
+	out, err := taowaCall(method, path, body, true)
+	if err != nil {
+		return gin.H{"code": 1, "msg": err.Error()}
+	}
+	return out
+}
+
+// taowaBuildAddBody 旧 add 参数 -> 新版 /sxzs/add 参数
+func taowaBuildAddBody(p gin.H) gin.H {
+	return gin.H{
+		"companyName": p["companyName"],
+		"studentName": p["userinfo"],
+		"phone":       p["userinfo2"],
+		"address":     p["userinfo3"],
+		"specs":       taowaNormalizeSpecs(p["data"]),
+		"fileName":    p["fileName"],
+	}
+}
+
+// taowaBuildAddBLBody 旧 addbl 参数 -> 新版 /sxzs/addbl 参数
+func taowaBuildAddBLBody(p gin.H) gin.H {
+	return gin.H{
+		"templateName":  p["templateName"],
+		"patientName":   p["patientName"],
+		"patientGender": p["patientGender"],
+		"patientAge":    p["patientAge"],
+		"department":    p["department"],
+		"condition":     p["condition"],
+		"treatment":     p["treatment"],
+		"diagnosisDate": p["diagnosisDate"],
+		"hospital":      p["hospital"],
+		"email":         p["email"],
+		"specs":         taowaNormalizeSpecs(p["data"]),
+		"fileName":      p["fileName"],
+	}
+}
+
+// taowaAsMap 兼容 encoding/json 的 map 与代码里构造的 gin.H
+func taowaAsMap(v interface{}) map[string]interface{} {
+	switch m := v.(type) {
+	case gin.H:
+		return map[string]interface{}(m)
+	case map[string]interface{}:
+		return m
+	default:
+		return nil
+	}
+}
+
+// taowaNormalizeSpecs 把旧 data（[{userinfo,userName,data:{name,...}}]）规整为新版 specs（[{name}]）
+func taowaNormalizeSpecs(data interface{}) []gin.H {
+	out := []gin.H{}
+	var arr []interface{}
+	switch v := data.(type) {
+	case []interface{}:
+		arr = v
+	case []gin.H:
+		for _, it := range v {
+			arr = append(arr, it)
+		}
+	case []map[string]interface{}:
+		for _, it := range v {
+			arr = append(arr, it)
+		}
+	}
+	for _, it := range arr {
+		m := taowaAsMap(it)
+		if m == nil {
+			continue
+		}
+		name := ""
+		if d := taowaAsMap(m["data"]); d != nil {
+			name = toStr(d["name"])
+		}
+		if name == "" {
+			name = toStr(m["name"])
+		}
+		if name == "" {
+			name = toStr(m["spec"])
+		}
+		if name != "" {
+			out = append(out, gin.H{"name": name})
+		}
+	}
+	return out
+}
+
+// taowaPublicGet 兼容旧调用名：新版统一走 taowaCall，返回原始 JSON 字节
+func taowaPublicGet(path string, query string) ([]byte, error) {
+	// 新版接口均需 token，路径直接是 /api/v1/sxzs/*
+	var method = "GET"
+	var body interface{}
+	p := path
+	if strings.HasPrefix(p, "http") {
+		// 旧代码传入的完整 URL（class.php/bl.php/gonggao.php）-> 新版路径
+		switch {
+		case strings.Contains(p, "class.php"):
+			p = "/api/v1/sxzs/companies"
+		case strings.Contains(p, "bl.php"):
+			p = "/api/v1/sxzs/templates"
+		case strings.Contains(p, "gonggao.php"):
+			p = "/api/v1/sxzs/notice"
+		default:
+			p = "/api/v1/sxzs/notice"
+		}
+	} else if strings.HasPrefix(p, "/chaxun.php") {
+		// 配送方式：新版无独立接口，用 specs 结构兼容 -> 直接返回空配送列表
+		return []byte(`{"code":1,"data":[]}`), nil
+	} else if strings.HasPrefix(p, "/sf.php") {
+		// 物流查询：新版走 /sxzs/express，需 oid；这里降级为空
+		return []byte(`{"code":1,"data":[]}`), nil
+	}
+	if !strings.HasPrefix(p, "/api/v1/") {
+		p = "/api/v1" + p
+	}
+	res, err := taowaCall(method, p, body, true)
+	if err != nil {
+		return nil, err
+	}
+	return json.Marshal(res)
 }
 
 // 解析源台标准响应 {code, msg, body}
@@ -113,6 +322,11 @@ func taowaBody(res gin.H) (gin.H, bool) {
 	if code != 1 {
 		return nil, false
 	}
+	// 新版协议：{code:1, data:[...]|{...}}，包装成 {"data": ...} 以兼容旧调用方
+	if data, ok := res["data"]; ok {
+		return gin.H{"data": data}, true
+	}
+	// 旧版协议：{code:1, body:{...}}
 	if body, ok := res["body"].(map[string]interface{}); ok {
 		return body, true
 	}
@@ -126,14 +340,14 @@ func taowaBody(res gin.H) (gin.H, bool) {
 
 // GET /api/taowa/companies 盖章公司列表（直接调上游 class.php）
 func TaowaCompanies(c *gin.Context) {
-	data, err := taowaPublicGet("https://www.sxzsjk.top/class.php", "")
+	data, err := taowaPublicGet("/api/v1/sxzs/companies", "")
 	if err != nil {
 		OK(c, gin.H{"companies": []gin.H{}, "configured": true, "msg": "上游不可达"})
 		return
 	}
 	var parsed struct {
-		Code int             `json:"code"`
-		Data []interface{}   `json:"data"`
+		Code int           `json:"code"`
+		Data []interface{} `json:"data"`
 	}
 	if json.Unmarshal(data, &parsed) != nil {
 		OK(c, gin.H{"companies": []gin.H{}, "configured": true, "msg": "上游数据格式错误"})
@@ -144,7 +358,7 @@ func TaowaCompanies(c *gin.Context) {
 
 // GET /api/taowa/templates 病历模板列表（直接调上游 bl.php）
 func TaowaTemplates(c *gin.Context) {
-	data, err := taowaPublicGet("https://www.sxzsjk.top/bl.php", "")
+	data, err := taowaPublicGet("/api/v1/sxzs/templates", "")
 	if err != nil {
 		OK(c, gin.H{"templates": []gin.H{}, "configured": true, "msg": "上游不可达"})
 		return
@@ -204,13 +418,13 @@ func TaowaDelivery(c *gin.Context) {
 
 // GET /api/taowa/notice 源台公告（直接调上游 gonggao.php）
 func TaowaNotice(c *gin.Context) {
-	data, err := taowaPublicGet("https://www.sxzsjk.top/gonggao.php", "")
+	data, err := taowaPublicGet("/api/v1/sxzs/notice", "")
 	if err != nil || len(data) == 0 {
 		OK(c, gin.H{"notice": taowaConf("tcgonggao", "")})
 		return
 	}
 	var parsed struct {
-		Code int `json:"code"`
+		Code int    `json:"code"`
 		Msg  string `json:"msg"`
 		Data []struct {
 			ID      string `json:"id"`
@@ -349,6 +563,7 @@ func TaowaOrderAdd(c *gin.Context) {
 		Remark      string        `json:"remark"`
 		Data        []interface{} `json:"data"`
 		FileName    string        `json:"fileName"`
+		UnitPrice   float64       `json:"unitPrice"` // 公司单价（新版源台价格在公司上，规格不单独计价）
 	}
 	if err := c.ShouldBindJSON(&req); err != nil {
 		Fail(c, "参数错误")
@@ -362,20 +577,28 @@ func TaowaOrderAdd(c *gin.Context) {
 		Fail(c, "请选择规格")
 		return
 	}
-	// 算价：规格价格合计
-	price := 0.0
+	// 规格名（新版源台规格只有一个 name，价格取公司单价 unitPrice）
 	names := []string{}
 	for _, d := range req.Data {
 		if m, ok := d.(map[string]interface{}); ok {
 			if dd, ok := m["data"].(map[string]interface{}); ok {
 				names = append(names, toStr(dd["name"]))
-				price += toFloat(dd["price"])
+			}
+		}
+	}
+	price := req.UnitPrice
+	if price <= 0 {
+		// 兼容旧前端：未传 unitPrice 时从规格里的 price 取（旧版源台规格带价）
+		for _, d := range req.Data {
+			if m, ok := d.(map[string]interface{}); ok {
+				if dd, ok := m["data"].(map[string]interface{}); ok {
+					price += toFloat(dd["price"])
+				}
 			}
 		}
 	}
 	if price <= 0 {
-		// 尝试从源台查价
-		Fail(c, "规格价格无效")
+		Fail(c, "价格无效，请重新选择公司")
 		return
 	}
 	remark := req.Remark
@@ -621,20 +844,22 @@ func TaowaOrderDel(c *gin.Context) {
 	OK(c, gin.H{"msg": "已删除"})
 }
 
-// POST /api/admin/taowa/sync  自动从源台拉分类+公司/模板，创建本地分类和商品，并回填配置
+// POST /api/admin/taowa/sync  校验源台连通 + 创建本地分类 + 回填配置ID
+// 注意：公司/模板列表不落库，前端下单时通过 /api/taowa/companies|templates 实时拉取，
+// 这样源台随时改价/增删公司都能立即生效。
 func TaowaSync(c *gin.Context) {
 	if !taowaCredsReady() {
-		Fail(c, "请先填写源台 UID 和 KEY")
+		Fail(c, "请先填写源台登录账号和密码")
 		return
 	}
 	now := time.Now().Format("2006-01-02 15:04:05")
 
-	// 1) 拉盖章公司列表
+	// 1) 拉盖章公司列表（仅用于连通性校验与返回总数，不落库）
 	gzRes := taowaProxy("sxgetclass", gin.H{})
 	gzBody, gzOk := taowaBody(gzRes)
 	if !gzOk {
 		msg, _ := gzRes["msg"].(string)
-		Fail(c, "拉取盖章公司失败: " + msg)
+		Fail(c, "拉取盖章公司失败: "+msg)
 		return
 	}
 	gzCompanies, _ := gzBody["data"].([]interface{})
@@ -645,61 +870,17 @@ func TaowaSync(c *gin.Context) {
 	if err := database.DB.Where("name = ?", gzFenleiName).First(&gzFL).Error; err != nil {
 		gzFL = model.FenLei{Name: gzFenleiName, Sort: "0", Status: "1", Time: now}
 		if err := database.DB.Create(&gzFL).Error; err != nil {
-			Fail(c, "创建盖章分类失败: " + err.Error())
+			Fail(c, "创建盖章分类失败: "+err.Error())
 			return
 		}
 	}
 	gzFLIDStr := strconv.FormatInt(gzFL.ID, 10)
 
-	// 3) 批量插入盖章商品（docking=taowa_gz）
-	gzCount := 0
-	for _, item := range gzCompanies {
-		m, ok := item.(map[string]interface{})
-		if !ok {
-			continue
-		}
-		name, _ := m["name"].(string)
-		if name == "" {
-			continue
-		}
-		// 跳过已存在
-		var cnt int64
-		database.DB.Model(&model.Class{}).Where("docking = ? AND name = ?", "taowa_gz", name).Count(&cnt)
-		if cnt > 0 {
-			continue
-		}
-		price, _ := m["price"].(string)
-		if price == "" {
-			if f, ok := m["price"].(float64); ok {
-				price = strconv.FormatFloat(f, 'f', 2, 64)
-			}
-		}
-		content, _ := m["content"].(string)
-		cls := model.Class{
-			Sort:      10,
-			Name:      name,
-			GetNoun:   "taowa_gz",
-			Noun:      "taowa_gz",
-			Price:     price,
-			QueryPlat: "taowa_gz",
-			Docking:   "taowa_gz",
-			YunSuan:   "*",
-			Content:   content,
-			AddTime:   now,
-			Status:    1,
-			FenLei:    gzFLIDStr,
-		}
-		if err := database.DB.Create(&cls).Error; err == nil {
-			gzCount++
-		}
-	}
-
-	// 4) 拉病历模板列表
+	// 3) 拉病历模板列表（仅连通性校验与总数，不落库）
 	blRes := taowaProxy("getclassbl", gin.H{})
 	blBody, blOk := taowaBody(blRes)
 	blTemplates, _ := blBody["data"].([]interface{})
 	blFLIDStr := ""
-	blCount := 0
 	if blOk {
 		blFenleiName := "实习病历"
 		var blFL model.FenLei
@@ -711,70 +892,64 @@ func TaowaSync(c *gin.Context) {
 		} else {
 			blFLIDStr = strconv.FormatInt(blFL.ID, 10)
 		}
-		for _, item := range blTemplates {
-			m, ok := item.(map[string]interface{})
-			if !ok {
-				continue
-			}
-			name, _ := m["name"].(string)
-			if name == "" {
-				continue
-			}
+	}
+
+	// 4) 回填配置项（存在则更新，不存在则插入）
+	setConfig := func(k, v string) {
+		res := database.DB.Model(&model.Config{}).Where("v = ?", k).Update("k", v)
+		if res.RowsAffected == 0 {
 			var cnt int64
-			database.DB.Model(&model.Class{}).Where("docking = ? AND name = ?", "taowa_bl", name).Count(&cnt)
-			if cnt > 0 {
-				continue
+			database.DB.Model(&model.Config{}).Where("v = ?", k).Count(&cnt)
+			if cnt == 0 {
+				database.DB.Create(&model.Config{V: k, K: v})
+			} else {
+				// 键存在但值与旧值相同导致 RowsAffected=0，无需处理
 			}
-			price, _ := m["price"].(string)
-			if price == "" {
-				if f, ok := m["price"].(float64); ok {
-					price = strconv.FormatFloat(f, 'f', 2, 64)
-				}
+		}
+	}
+	setConfig("taowa_fenlei", gzFLIDStr)
+	setConfig("taowa_blfenlei", blFLIDStr)
+	// 平台ID：优先取源台 meta 接口返回的 hid/blhid（新版协议），失败回退货源表
+	var metaHID, metaBLHID int64
+	if metaRes, err := taowaCall("GET", "/api/v1/sxzs/meta", nil, true); err == nil {
+		if body, ok := taowaBody(metaRes); ok {
+			if d, ok := body["data"].(map[string]interface{}); ok {
+				metaHID = parseInt64(fmt.Sprintf("%v", d["hid"]))
+				metaBLHID = parseInt64(fmt.Sprintf("%v", d["blhid"]))
 			}
-			cls := model.Class{
-				Sort:      10,
-				Name:      name,
-				GetNoun:   "taowa_bl",
-				Noun:      "taowa_bl",
-				Price:     price,
-				QueryPlat: "taowa_bl",
-				Docking:   "taowa_bl",
-				YunSuan:   "*",
-				Content:   "",
-				AddTime:   now,
-				Status:    1,
-				FenLei:    blFLIDStr,
-			}
-			if err := database.DB.Create(&cls).Error; err == nil {
-				blCount++
+		}
+	}
+	if metaHID > 0 {
+		setConfig("taowa_hid", strconv.FormatInt(metaHID, 10))
+	}
+	if metaBLHID > 0 {
+		setConfig("taowa_blhid", strconv.FormatInt(metaBLHID, 10))
+	}
+	// 回退：若 meta 未取到，用货源表的 hid（qywk.top 那条记录）
+	var huoYuan struct {
+		HID int64 `gorm:"column:hid"`
+	}
+	if metaHID <= 0 {
+		database.DB.Model(&model.HuoYuan{}).Where("url LIKE ?", "%qywk.top%").First(&huoYuan)
+		if huoYuan.HID > 0 {
+			hidStr := strconv.FormatInt(huoYuan.HID, 10)
+			setConfig("taowa_hid", hidStr)
+			if metaBLHID <= 0 {
+				setConfig("taowa_blhid", hidStr)
 			}
 		}
 	}
 
-	// 5) 回填配置项
-	setConfig := func(k, v string) {
-		database.DB.Model(&model.Config{}).Where("v = ?", k).Update("k", v)
-	}
-	setConfig("taowa_fenlei", gzFLIDStr)
-	setConfig("taowa_blfenlei", blFLIDStr)
-	// 平台ID = 货源表的 hid（qywk.top 那条记录）
-	var huoYuan struct {
-		HID int64 `gorm:"column:hid"`
-	}
-	database.DB.Model(&model.HuoYuan{}).Where("url LIKE ?", "%qywk.top%").First(&huoYuan)
-	if huoYuan.HID > 0 {
-		hidStr := strconv.FormatInt(huoYuan.HID, 10)
-		setConfig("taowa_hid", hidStr)
-		setConfig("taowa_blhid", hidStr)
-	}
-
 	OK(c, gin.H{
 		"gz_fenlei_id": gzFLIDStr,
-		"gz_count":     gzCount,
+		"gz_count":     len(gzCompanies), // 源台实时公司数（不落库）
 		"gz_total":     len(gzCompanies),
 		"bl_fenlei_id": blFLIDStr,
-		"bl_count":     blCount,
+		"bl_count":     len(blTemplates), // 源台实时模板数（不落库）
 		"bl_total":     len(blTemplates),
+		"hid":          metaHID,
+		"blhid":        metaBLHID,
 		"huoyuan_hid":  huoYuan.HID,
+		"realtime":     true,
 	})
 }

@@ -300,6 +300,191 @@ func DakaAPI(c *gin.Context) {
 	dakaHandle(c, act, form, user)
 }
 
+// dakaAsMap 兼容 gin.H 与 encoding/json 解出的 map[string]interface{}
+func dakaAsMap(v interface{}) map[string]interface{} {
+	switch m := v.(type) {
+	case gin.H:
+		return map[string]interface{}(m)
+	case map[string]interface{}:
+		return m
+	default:
+		return nil
+	}
+}
+
+// dakaOrderList 可复用的打卡订单列表逻辑（供内部 DakaAPI 与对外 partner API 共用）
+func dakaOrderList(form gin.H, user model.User) gin.H {
+	uid := user.UID
+	s := func(k string) string { return strings.TrimSpace(toStr(form[k])) }
+
+	var list []model.SxdkOrder
+	q := database.DB.Where("uid = ?", uid)
+	if s("id") != "" {
+		q = q.Where("id = ?", parseInt64(s("id")))
+	}
+	if s("platform") != "" {
+		q = q.Where("platform = ?", s("platform"))
+	}
+	q.Order("id desc").Find(&list)
+	type row struct {
+		model.SxdkOrder
+		Price   float64 `json:"price"`
+		Day     int     `json:"day"`
+		Expired bool    `json:"expired"`
+	}
+	out := []row{}
+	for _, o := range list {
+		day := dakaCalcDays(time.Now(), o.EndTime, o.CheckWeek)
+		expired := false
+		if et, err := time.ParseInLocation("2006-01-02", o.EndTime, time.Local); err == nil {
+			expired = et.Add(24*time.Hour - time.Second).Before(time.Now())
+		}
+		out = append(out, row{SxdkOrder: o, Price: dakaQPrice(o.Platform, user.AddPrice), Day: day, Expired: expired})
+	}
+	return gin.H{"code": 0, "data": out}
+}
+
+// dakaAddOrder 可复用的打卡下单逻辑（供内部 DakaAPI 与对外 partner API 共用）
+// 返回值沿用内部协议：code=0 成功，非 0 失败；成功时额外带 data 方便对外接口取订单号
+func dakaAddOrder(form gin.H, user model.User) gin.H {
+	uid := user.UID
+	formD := gin.H{}
+	if f, ok := form["form"].(map[string]interface{}); ok {
+		formD = f
+	} else if f, ok := form["form"].(gin.H); ok {
+		formD = f
+	} else if f, ok := form["form"].(string); ok {
+		json.Unmarshal([]byte(f), &formD)
+	}
+	if len(formD) == 0 {
+		formD = form
+	}
+	platform := toStr(formD["platform"])
+	phone := toStr(formD["phone"])
+	password := toStr(formD["password"])
+	name := toStr(formD["name"])
+	address := toStr(formD["address"])
+	checkTime := toStr(formD["check_time"])
+	upCheckTime := toStr(formD["up_check_time"])
+	downCheckTime := toStr(formD["down_check_time"])
+	checkWeek := toStr(formD["check_week"])
+	endTime := toStr(formD["end_time"])
+	dayPaper := toInt(formD["day_paper"])
+	weekPaper := toInt(formD["week_paper"])
+	monthPaper := toInt(formD["month_paper"])
+	runType := toInt(formD["runType"])
+
+	day := dakaCalcDays(time.Now(), endTime, checkWeek)
+	bei := 1
+	if platform == "xyb" && runType == 3 {
+		bei = 5
+	}
+	var cnt int64
+	database.DB.Model(&model.SxdkOrder{}).Where("uid = ? AND phone = ? AND platform = ?", uid, phone, platform).Count(&cnt)
+	if cnt > 0 {
+		return gin.H{"code": 1, "msg": "订单已存在"}
+	}
+	et, err := time.ParseInLocation("2006-01-02", endTime, time.Local)
+	if err != nil || !et.Add(24*time.Hour-time.Second).After(time.Now()) {
+		return gin.H{"code": 1, "msg": "下单天数不符合规范"}
+	}
+	money := dakaQPrice(platform, user.AddPrice) * float64(day) * float64(bei)
+	if money < 0 {
+		return gin.H{"code": 1, "msg": "金额异常"}
+	}
+	if user.Money < math.Round(money) {
+		return gin.H{"code": 1, "msg": "余额不足"}
+	}
+	res := dakaPost("addOrder", gin.H{
+		"platform": platform, "phone": phone, "password": password, "name": name,
+		"address": address, "check_time": checkTime, "up_check_time": upCheckTime,
+		"down_check_time": downCheckTime, "check_week": checkWeek, "end_time": endTime,
+		"day_paper": dayPaper, "week_paper": weekPaper, "month_paper": monthPaper,
+		"runType": runType,
+	}, uid)
+	if code, _ := res["code"].(float64); code != 0 {
+		return res
+	}
+	sel := dakaAsMap(res["selectOrderById"])
+	var upID int64
+	if arr, ok := sel["data"].([]interface{}); ok && len(arr) == 1 {
+		if row0 := dakaAsMap(arr[0]); row0 != nil {
+			upID = int64(toFloat(row0["id"]))
+		}
+	}
+	if upID <= 0 {
+		return gin.H{"code": 1, "msg": "下单失败，请联系管理员"}
+	}
+	if upCheckTime == "" {
+		upCheckTime = checkTime
+	}
+	wxpush := map[string]interface{}{"wxpush": ""}
+	if platform == "xyb" {
+		wxpush["runType"] = runType
+	}
+	wxpushJSON, _ := json.Marshal(wxpush)
+	now := time.Now()
+	nw := model.SxdkOrder{
+		SxdkID: upID, UID: uid, Platform: platform, Phone: phone, Password: password,
+		Code: 1, WxPush: string(wxpushJSON), Name: name, Address: address,
+		UpCheckTime: upCheckTime, DownCheck: downCheckTime, CheckWeek: checkWeek,
+		EndTime: endTime, DayPaper: dayPaper, WeekPaper: weekPaper, MonthPaper: monthPaper,
+		CreateTime: now.Format("2006-01-02 15:04:05"), UpdateTime: now.Format("2006-01-02 15:04:05"),
+	}
+	if err := database.DB.Create(&nw).Error; err != nil {
+		return gin.H{"code": 1, "msg": "本地记录失败"}
+	}
+	database.DB.Model(&user).Update("money", user.Money-money)
+	dakaWlog(uid, "TaiShan-本台添加成功", fmt.Sprintf("%s %s 对接id：%d 天数：%d 结束：%s 扣除%.2f", platform, phone, upID, day, endTime, money), -money)
+	return gin.H{
+		"code": 0,
+		"msg":  fmt.Sprintf("订单添加成功，扣除%.2f元！", money),
+		"data": gin.H{"id": nw.ID, "sxdkId": upID, "platform": platform, "day": day, "money": round2(money)},
+	}
+}
+
+// dakaDeleteOrder 可复用的打卡删单/退款逻辑（供内部 DakaAPI 与对外 partner API 共用）
+func dakaDeleteOrder(form gin.H, user model.User) gin.H {
+	uid := user.UID
+	s := func(k string) string { return strings.TrimSpace(toStr(form[k])) }
+	id := parseInt64(s("id"))
+	o, ok := dakaOwnOrder(uid, id)
+	if !ok {
+		return gin.H{"code": 1, "msg": "您无此订单"}
+	}
+	res := dakaPost("deleteOrder", gin.H{"id": o.SxdkID, "platform": o.Platform, "check_week": o.CheckWeek, "end_time": o.EndTime, "wxpush": o.WxPush}, uid)
+	if code, _ := res["code"].(float64); code != 0 {
+		msg, _ := res["msg"].(string)
+		dakaWlog(uid, "TaiShan-删单失败", fmt.Sprintf("本台id：%d 原因：%s", id, msg), 0)
+		return gin.H{"code": 1, "msg": "删除失败，请联系管理员"}
+	}
+	otherMsg := ""
+	refund := 0.0
+	day := dakaCalcDays(time.Now(), o.EndTime, o.CheckWeek)
+	if dakaConf("daka_del_return", "true") == "true" {
+		wx := dakaProcessWxpush(o.WxPush)
+		bei := 1
+		if o.Platform == "xyb" {
+			if rt, ok := wx["runType"].(float64); ok && rt == 3 {
+				bei = 5
+			}
+		}
+		refund = dakaQPrice(o.Platform, user.AddPrice) * float64(day) * float64(bei)
+		if refund > 0 {
+			if et, err := time.ParseInLocation("2006-01-02", o.EndTime, time.Local); err == nil && et.Add(24*time.Hour-time.Second).After(time.Now()) {
+				otherMsg = fmt.Sprintf("，订单未到期，已退款：%.2f", refund)
+				database.DB.Model(&user).Update("money", user.Money+refund)
+			} else {
+				otherMsg = "，此订单已到期，无需退款"
+				refund = 0
+			}
+		}
+	}
+	database.DB.Delete(&o)
+	dakaWlog(uid, "TaiShan-删单成功", fmt.Sprintf("本台id：%d 对接id：%d %s 结束：%s 剩余天数：%d%s", id, o.SxdkID, o.Platform, o.EndTime, day, otherMsg), refund)
+	return gin.H{"code": 0, "msg": "删除成功" + otherMsg, "data": gin.H{"id": id, "refund": round2(refund)}}
+}
+
 func dakaHandle(c *gin.Context, act string, form gin.H, user model.User) {
 	uid := user.UID
 	s := func(k string) string { v, _ := form[k].(string); return strings.TrimSpace(v) }
@@ -318,172 +503,16 @@ func dakaHandle(c *gin.Context, act string, form gin.H, user model.User) {
 		c.JSON(http.StatusOK, gin.H{"code": 0, "data": dakaConf("tcgonggao", "")})
 	case "order":
 		// 我的订单列表 + 平台价格/剩余天数
-		var list []model.SxdkOrder
-		q := database.DB.Where("uid = ?", uid)
-		if s("id") != "" {
-			q = q.Where("id = ?", parseInt64(s("id")))
-		}
-		if s("platform") != "" {
-			q = q.Where("platform = ?", s("platform"))
-		}
-		q.Order("id desc").Find(&list)
-		type row struct {
-			model.SxdkOrder
-			Price   float64 `json:"price"`
-			Day     int     `json:"day"`
-			Expired bool    `json:"expired"`
-		}
-		out := []row{}
-		for _, o := range list {
-			day := dakaCalcDays(time.Now(), o.EndTime, o.CheckWeek)
-			expired := false
-			if et, err := time.ParseInLocation("2006-01-02", o.EndTime, time.Local); err == nil {
-				expired = et.Add(24*time.Hour - time.Second).Before(time.Now())
-			}
-			out = append(out, row{SxdkOrder: o, Price: dakaQPrice(o.Platform, user.AddPrice), Day: day, Expired: expired})
-		}
-		c.JSON(http.StatusOK, gin.H{"code": 0, "data": out})
+		c.JSON(http.StatusOK, dakaOrderList(form, user))
 	case "add":
-		formD := gin.H{}
-		if f, ok := form["form"].(map[string]interface{}); ok {
-			formD = f
-		} else if f, ok := form["form"].(string); ok {
-			json.Unmarshal([]byte(f), &formD)
-		}
-		if len(formD) == 0 {
-			formD = form
-		}
-		platform := toStr(formD["platform"])
-		phone := toStr(formD["phone"])
-		password := toStr(formD["password"])
-		name := toStr(formD["name"])
-		address := toStr(formD["address"])
-		checkTime := toStr(formD["check_time"])
-		upCheckTime := toStr(formD["up_check_time"])
-		downCheckTime := toStr(formD["down_check_time"])
-		checkWeek := toStr(formD["check_week"])
-		endTime := toStr(formD["end_time"])
-		dayPaper := toInt(formD["day_paper"])
-		weekPaper := toInt(formD["week_paper"])
-		monthPaper := toInt(formD["month_paper"])
-		runType := toInt(formD["runType"])
-
-		day := dakaCalcDays(time.Now(), endTime, checkWeek)
-		bei := 1
-		if platform == "xyb" && runType == 3 {
-			bei = 5
-		}
-		// 已存在检查
-		var cnt int64
-		database.DB.Model(&model.SxdkOrder{}).Where("uid = ? AND phone = ? AND platform = ?", uid, phone, platform).Count(&cnt)
-		if cnt > 0 {
-			c.JSON(http.StatusOK, gin.H{"code": 1, "msg": "订单已存在"})
-			return
-		}
-		et, err := time.ParseInLocation("2006-01-02", endTime, time.Local)
-		if err != nil || !et.Add(24*time.Hour-time.Second).After(time.Now()) {
-			c.JSON(http.StatusOK, gin.H{"code": 1, "msg": "下单天数不符合规范"})
-			return
-		}
-		money := dakaQPrice(platform, user.AddPrice) * float64(day) * float64(bei)
-		if money < 0 {
-			c.JSON(http.StatusOK, gin.H{"code": 1, "msg": "金额异常"})
-			return
-		}
-		if user.Money < math.Round(money) {
-			c.JSON(http.StatusOK, gin.H{"code": 1, "msg": "余额不足"})
-			return
-		}
-		// 源台下单
-		res := dakaPost("addOrder", gin.H{
-			"platform": platform, "phone": phone, "password": password, "name": name,
-			"address": address, "check_time": checkTime, "up_check_time": upCheckTime,
-			"down_check_time": downCheckTime, "check_week": checkWeek, "end_time": endTime,
-			"day_paper": dayPaper, "week_paper": weekPaper, "month_paper": monthPaper,
-			"runType": runType,
-		}, uid)
-		if code, _ := res["code"].(float64); code != 0 {
-			c.JSON(http.StatusOK, res)
-			return
-		}
-		sel, _ := res["selectOrderById"].(gin.H)
-		var upID int64
-		if arr, ok := sel["data"].([]interface{}); ok && len(arr) == 1 {
-			if row0, ok := arr[0].(map[string]interface{}); ok {
-				upID = int64(toFloat(row0["id"]))
-			}
-		}
-		if upID <= 0 {
-			c.JSON(http.StatusOK, gin.H{"code": 1, "msg": "下单失败，请联系管理员"})
-			return
-		}
-		if upCheckTime == "" {
-			upCheckTime = checkTime
-		}
-		wxpush := gin.H{"wxpush": ""}
-		if platform == "xyb" {
-			wxpush["runType"] = runType
-		}
-		wxpushJSON, _ := json.Marshal(wxpush)
-		now := time.Now()
-		nw := model.SxdkOrder{
-			SxdkID: upID, UID: uid, Platform: platform, Phone: phone, Password: password,
-			Code: 1, WxPush: string(wxpushJSON), Name: name, Address: address,
-			UpCheckTime: upCheckTime, DownCheck: downCheckTime, CheckWeek: checkWeek,
-			EndTime: endTime, DayPaper: dayPaper, WeekPaper: weekPaper, MonthPaper: monthPaper,
-			CreateTime: now.Format("2006-01-02 15:04:05"), UpdateTime: now.Format("2006-01-02 15:04:05"),
-		}
-		if err := database.DB.Create(&nw).Error; err != nil {
-			c.JSON(http.StatusOK, gin.H{"code": 1, "msg": "本地记录失败"})
-			return
-		}
-		database.DB.Model(&user).Update("money", user.Money-money)
-		dakaWlog(uid, "TaiShan-本台添加成功", fmt.Sprintf("%s %s 对接id：%d 天数：%d 结束：%s 扣除%.2f", platform, phone, upID, day, endTime, money), -money)
-		c.JSON(http.StatusOK, gin.H{"code": 0, "msg": fmt.Sprintf("订单添加成功，扣除%.2f元！", money)})
+		c.JSON(http.StatusOK, dakaAddOrder(form, user))
 	case "searchPhoneInfo":
 		res := dakaPost("searchPhoneInfo", gin.H{
 			"platform": s("platform"), "phone": s("phone"), "password": s("password"),
 		}, uid)
 		c.JSON(http.StatusOK, res)
 	case "del":
-		id := parseInt64(s("id"))
-		o, ok := dakaOwnOrder(uid, id)
-		if !ok {
-			c.JSON(http.StatusOK, gin.H{"code": 1, "msg": "您无此订单"})
-			return
-		}
-		res := dakaPost("deleteOrder", gin.H{"id": o.SxdkID, "platform": o.Platform, "check_week": o.CheckWeek, "end_time": o.EndTime, "wxpush": o.WxPush}, uid)
-		if code, _ := res["code"].(float64); code == 0 {
-			otherMsg := ""
-			refund := 0.0
-			day := dakaCalcDays(time.Now(), o.EndTime, o.CheckWeek)
-			if dakaConf("daka_del_return", "true") == "true" {
-				wx := dakaProcessWxpush(o.WxPush)
-				bei := 1
-				if o.Platform == "xyb" {
-					if rt, ok := wx["runType"].(float64); ok && rt == 3 {
-						bei = 5
-					}
-				}
-				refund = dakaQPrice(o.Platform, user.AddPrice) * float64(day) * float64(bei)
-				if refund > 0 {
-					if et, err := time.ParseInLocation("2006-01-02", o.EndTime, time.Local); err == nil && et.Add(24*time.Hour-time.Second).After(time.Now()) {
-						otherMsg = fmt.Sprintf("，订单未到期，已退款：%.2f", refund)
-						database.DB.Model(&user).Update("money", user.Money+refund)
-					} else {
-						otherMsg = "，此订单已到期，无需退款"
-						refund = 0
-					}
-				}
-			}
-			database.DB.Delete(&o)
-			dakaWlog(uid, "TaiShan-删单成功", fmt.Sprintf("本台id：%d 对接id：%d %s 结束：%s 剩余天数：%d%s", id, o.SxdkID, o.Platform, o.EndTime, day, otherMsg), refund)
-			c.JSON(http.StatusOK, gin.H{"code": 0, "msg": "删除成功" + otherMsg})
-		} else {
-			msg, _ := res["msg"].(string)
-			dakaWlog(uid, "TaiShan-删单失败", fmt.Sprintf("本台id：%d 原因：%s", id, msg), 0)
-			c.JSON(http.StatusOK, gin.H{"code": 1, "msg": "删除失败，请联系管理员"})
-		}
+		c.JSON(http.StatusOK, dakaDeleteOrder(form, user))
 	case "getLog":
 		id := parseInt64(s("id"))
 		o, ok := dakaOwnOrder(uid, id)

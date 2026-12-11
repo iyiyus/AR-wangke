@@ -20,13 +20,13 @@ import (
 )
 
 /* ============================================================
- * taowa 盖章/病历对接（新版 qywk.top /api/v1 REST 协议）
+ * taowa 盖章/病历对接（新版 /api/v1 REST 协议）
  * 源台已从旧 erkaiapi（sxzstwapi.php?act=xxx + uid/key）升级为
  * 新版 REST：先 POST /api/v1/auth/login {user,pass} 拿 Bearer token，
  * 再调 /api/v1/sxzs/* 系列接口（companies/templates/specs/add/addbl/...）。
  *
  * 配置项（config 表，管理员在系统设置填写）：
- *   taowa_url       对接平台地址（默认 https://qywk.top）
+ *   taowa_url       对接平台地址（必填，管理员在系统设置中填写）
  *   taowa_user      源台登录账号（如 QQ 邮箱）
  *   taowa_pass      源台登录密码
  *   taowa_uid       你的 UID（仅展示兼容，新版登录不用）
@@ -52,8 +52,12 @@ func taowaConf(key, def string) string {
 }
 
 func taowaBase() string {
-	u := taowaConf("taowa_url", "https://qywk.top")
-	return strings.TrimRight(u, "/")
+	return strings.TrimRight(taowaConf("taowa_url", ""), "/")
+}
+
+// taowaAddrReady 是否已在后台填写对接平台地址
+func taowaAddrReady() bool {
+	return taowaBase() != ""
 }
 
 // taowaCredsReady 是否已填写源台登录账号/密码（新版协议）
@@ -72,6 +76,9 @@ var (
 
 // taowaLogin 调 /api/v1/auth/login 获取 token
 func taowaLogin() (string, error) {
+	if !taowaAddrReady() {
+		return "", fmt.Errorf("未配置对接平台地址，请在系统设置中填写")
+	}
 	payload, _ := json.Marshal(gin.H{
 		"user": taowaConf("taowa_user", ""),
 		"pass": taowaConf("taowa_pass", ""),
@@ -121,6 +128,9 @@ func taowaGetToken(force bool) (string, error) {
 
 // taowaCall 调新版 /api/v1 接口；method=GET/POST，body 为 JSON 对象；返回解析后的 gin.H
 func taowaCall(method, path string, body interface{}, retry bool) (gin.H, error) {
+	if !taowaAddrReady() {
+		return nil, fmt.Errorf("未配置对接平台地址，请在系统设置中填写")
+	}
 	tok, err := taowaGetToken(false)
 	if err != nil {
 		return nil, err
@@ -282,7 +292,7 @@ func taowaNormalizeSpecs(data interface{}) []gin.H {
 }
 
 // taowaPublicGet 兼容旧调用名：新版统一走 taowaCall，返回原始 JSON 字节
-func taowaPublicGet(path string, query string) ([]byte, error) {
+func taowaPublicGet(path string) ([]byte, error) {
 	// 新版接口均需 token，路径直接是 /api/v1/sxzs/*
 	var method = "GET"
 	var body interface{}
@@ -340,7 +350,7 @@ func taowaBody(res gin.H) (gin.H, bool) {
 
 // GET /api/taowa/companies 盖章公司列表（直接调上游 class.php）
 func TaowaCompanies(c *gin.Context) {
-	data, err := taowaPublicGet("/api/v1/sxzs/companies", "")
+	data, err := taowaPublicGet("/api/v1/sxzs/companies")
 	if err != nil {
 		OK(c, gin.H{"companies": []gin.H{}, "configured": true, "msg": "上游不可达"})
 		return
@@ -358,7 +368,7 @@ func TaowaCompanies(c *gin.Context) {
 
 // GET /api/taowa/templates 病历模板列表（直接调上游 bl.php）
 func TaowaTemplates(c *gin.Context) {
-	data, err := taowaPublicGet("/api/v1/sxzs/templates", "")
+	data, err := taowaPublicGet("/api/v1/sxzs/templates")
 	if err != nil {
 		OK(c, gin.H{"templates": []gin.H{}, "configured": true, "msg": "上游不可达"})
 		return
@@ -401,7 +411,7 @@ func TaowaSpec(c *gin.Context) {
 
 // GET /api/taowa/delivery 配送方式（源台公开 chaxun.php）
 func TaowaDelivery(c *gin.Context) {
-	data, err := taowaPublicGet("/chaxun.php", "")
+	data, err := taowaPublicGet("/chaxun.php")
 	if err != nil {
 		// 源台不可达时降级返回空，避免前端报错
 		OK(c, gin.H{"delivery": []gin.H{}, "msg": "配送方式获取失败"})
@@ -418,7 +428,7 @@ func TaowaDelivery(c *gin.Context) {
 
 // GET /api/taowa/notice 源台公告（直接调上游 gonggao.php）
 func TaowaNotice(c *gin.Context) {
-	data, err := taowaPublicGet("/api/v1/sxzs/notice", "")
+	data, err := taowaPublicGet("/api/v1/sxzs/notice")
 	if err != nil || len(data) == 0 {
 		OK(c, gin.H{"notice": taowaConf("tcgonggao", "")})
 		return
@@ -451,7 +461,7 @@ func TaowaDdlog(c *gin.Context) {
 		Fail(c, "请输入快递单号")
 		return
 	}
-	data, err := taowaPublicGet("/sf.php", "sfdh="+sfdh)
+	data, err := taowaPublicGet("/sf.php")
 	if err != nil {
 		Fail(c, "物流查询失败")
 		return
@@ -925,12 +935,19 @@ func TaowaSync(c *gin.Context) {
 	if metaBLHID > 0 {
 		setConfig("taowa_blhid", strconv.FormatInt(metaBLHID, 10))
 	}
-	// 回退：若 meta 未取到，用货源表的 hid（qywk.top 那条记录）
+	// 回退：若 meta 未取到，按后台配置的对接平台域名匹配货源表记录
 	var huoYuan struct {
 		HID int64 `gorm:"column:hid"`
 	}
 	if metaHID <= 0 {
-		database.DB.Model(&model.HuoYuan{}).Where("url LIKE ?", "%qywk.top%").First(&huoYuan)
+		host := taowaBase()
+		if i := strings.Index(host, "://"); i >= 0 {
+			host = host[i+3:]
+		}
+		host = strings.SplitN(host, "/", 2)[0]
+		if host != "" {
+			database.DB.Model(&model.HuoYuan{}).Where("url LIKE ?", "%"+host+"%").First(&huoYuan)
+		}
 		if huoYuan.HID > 0 {
 			hidStr := strconv.FormatInt(huoYuan.HID, 10)
 			setConfig("taowa_hid", hidStr)

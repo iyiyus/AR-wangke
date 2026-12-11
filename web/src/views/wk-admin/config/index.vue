@@ -126,7 +126,7 @@
           <ElForm :model="conf" label-width="170px" class="max-w-2xl">
             <ElAlert type="info" :closable="false" class="!mb-4"
               title="盖章/病历对接（taowa）。填写源台地址与源台登录账号、密码后，点“一键同步”拉取公司与模板。" />
-            <ElFormItem label="对接平台地址"><ElInput v-model="conf.taowa_url" placeholder="https://qywk.top" /></ElFormItem>
+            <ElFormItem label="对接平台地址"><ElInput v-model="conf.taowa_url" placeholder="https://你的源台域名" /></ElFormItem>
             <ElFormItem label="源台登录账号"><ElInput v-model="conf.taowa_user" placeholder="源台登录账号（如 QQ 邮箱）" /></ElFormItem>
             <ElFormItem label="源台登录密码"><ElInput v-model="conf.taowa_pass" type="password" show-password placeholder="源台登录密码" /></ElFormItem>
             <ElFormItem label="盖章价格倍数"><ElInput v-model="conf.taowa_jg" placeholder="2" /></ElFormItem>

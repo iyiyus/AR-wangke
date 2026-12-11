@@ -48,33 +48,46 @@
       </ElForm>
 
       <!-- 筛选 + 全选 -->
-      <div class="flex gap-2 mb-2">
+      <div class="flex gap-2 mb-2 flex-wrap">
         <ElInput v-model="filterKeyword" placeholder="按名称搜索" clearable size="small" style="width:200px" />
         <ElSelect v-model="filterFenLei" placeholder="按远端分类筛选" clearable size="small" style="width:160px">
           <ElOption v-for="fl in remoteFenLeiOptions" :key="fl" :label="fl" :value="fl" />
         </ElSelect>
-        <ElButton size="small" @click="selectAllFiltered">全选筛选结果（{{ filteredRemote.length }}）</ElButton>
-        <ElButton size="small" @click="clearSelection">清空选择</ElButton>
+        <ElButton size="small" :disabled="!filteredRemote.length" @click="selectAllFiltered">
+          全选筛选结果（{{ filteredRemote.length }}）
+        </ElButton>
+        <ElButton size="small" :disabled="!selectedSet.size" @click="clearSelection">清空选择</ElButton>
         <span class="ml-auto text-sm text-g-500 self-center">
-          已选 <b class="text-theme">{{ selectedItems.length }}</b> / {{ remoteList.length }}
+          已选 <b class="text-theme">{{ selectedSet.size }}</b> / {{ remoteList.length }}
         </span>
       </div>
 
-      <ElTable v-loading="fetching" :data="filteredRemote" max-height="450"
-        ref="remoteTableRef" row-key="cid"
-        @selection-change="(rows: any[]) => selectedItems = rows"
+      <ElTable v-loading="fetching" :data="pagedRemote" max-height="450" row-key="cid"
         :show-overflow-tooltip="true" border>
-        <ElTableColumn type="selection" width="40" reserve-selection />
-        <ElTableColumn prop="cid" label="远端CID" width="80" />
-        <ElTableColumn prop="name" label="平台名称" min-width="200" />
+        <ElTableColumn width="46" align="center">
+          <template #header>
+            <ElCheckbox :model-value="pageAllChecked" :indeterminate="pageIndeterminate" @change="togglePage" />
+          </template>
+          <template #default="{ row }">
+            <ElCheckbox :model-value="selectedSet.has(String(row.cid))" @change="toggleRow(row)" />
+          </template>
+        </ElTableColumn>
+        <ElTableColumn prop="cid" label="远端CID" width="90" />
+        <ElTableColumn prop="name" label="平台名称" min-width="220" />
         <ElTableColumn prop="price" label="远端价格" width="90" />
-        <ElTableColumn prop="fenlei" label="远端分类" width="80" />
+        <ElTableColumn prop="fenlei" label="远端分类" width="90" />
         <ElTableColumn prop="noun" label="对接编号" width="90" />
       </ElTable>
+
+      <div class="flex justify-end mt-2">
+        <ElPagination v-model:current-page="page" v-model:page-size="pageSize"
+          :total="filteredRemote.length" :page-sizes="[50, 100, 200, 500]"
+          layout="total, sizes, prev, pager, next, jumper" small background />
+      </div>
       <template #footer>
         <ElButton @click="importVisible = false">取消</ElButton>
-        <ElButton type="primary" :loading="importing" @click="handleImport" :disabled="!selectedItems.length">
-          导入选中 ({{ selectedItems.length }})
+        <ElButton type="primary" :loading="importing" @click="handleImport" :disabled="!selectedSet.size">
+          导入选中 ({{ selectedSet.size }})
         </ElButton>
       </template>
     </ElDialog>
@@ -122,7 +135,7 @@
 </template>
 
 <script setup lang="ts">
-  import { ref, onMounted, computed } from 'vue'
+  import { ref, onMounted, computed, watch } from 'vue'
   import { ElTag, ElMessage, ElMessageBox } from 'element-plus'
   import { useTable } from '@/hooks/core/useTable'
   import ArtButtonTable from '@/components/core/forms/art-button-table/index.vue'
@@ -164,10 +177,11 @@
     use_remote: true, markup_mode: 'multiply', price_markup: '1.2'
   })
   const remoteList = ref<any[]>([])
-  const selectedItems = ref<any[]>([])
-  const remoteTableRef = ref<any>()
+  const selectedSet = ref<Set<string>>(new Set())
   const filterKeyword = ref('')
   const filterFenLei = ref('')
+  const page = ref(1)
+  const pageSize = ref(100)
 
   const filteredRemote = computed(() => {
     let list = remoteList.value
@@ -181,17 +195,63 @@
     return list
   })
 
+  // 只渲染当前页，避免几千条一次性进表格造成卡死
+  const pagedRemote = computed(() => {
+    const start = (page.value - 1) * pageSize.value
+    return filteredRemote.value.slice(start, start + pageSize.value)
+  })
+
+  const remoteMap = computed(() => {
+    const map = new Map<string, any>()
+    remoteList.value.forEach(r => map.set(String(r.cid), r))
+    return map
+  })
+
+  const selectedItems = computed(() => {
+    const items: any[] = []
+    selectedSet.value.forEach(key => {
+      const item = remoteMap.value.get(key)
+      if (item) items.push(item)
+    })
+    return items
+  })
+
+  const pageAllChecked = computed(() =>
+    pagedRemote.value.length > 0 && pagedRemote.value.every(r => selectedSet.value.has(String(r.cid)))
+  )
+  const pageIndeterminate = computed(() =>
+    !pageAllChecked.value && pagedRemote.value.some(r => selectedSet.value.has(String(r.cid)))
+  )
+
   const remoteFenLeiOptions = computed(() => {
     const set = new Set<string>()
     remoteList.value.forEach(r => r.fenlei && set.add(r.fenlei))
     return Array.from(set).sort()
   })
 
+  watch([filterKeyword, filterFenLei], () => { page.value = 1 })
+  watch(pageSize, () => { page.value = 1 })
+
+  const toggleRow = (row: any) => {
+    const key = String(row.cid)
+    if (selectedSet.value.has(key)) selectedSet.value.delete(key)
+    else selectedSet.value.add(key)
+  }
+
+  const togglePage = (val: any) => {
+    const checked = !!val
+    pagedRemote.value.forEach(r => {
+      const key = String(r.cid)
+      if (checked) selectedSet.value.add(key)
+      else selectedSet.value.delete(key)
+    })
+  }
+
   const selectAllFiltered = () => {
-    filteredRemote.value.forEach(r => remoteTableRef.value?.toggleRowSelection(r, true))
+    filteredRemote.value.forEach(r => selectedSet.value.add(String(r.cid)))
   }
   const clearSelection = () => {
-    remoteTableRef.value?.clearSelection()
+    selectedSet.value.clear()
   }
 
   onMounted(async () => {
@@ -209,6 +269,8 @@
     try {
       const res = await fetchRemoteClass(importForm.value.hid)
       remoteList.value = res || []
+      selectedSet.value = new Set()
+      page.value = 1
       ElMessage.success(`拉取到 ${remoteList.value.length} 个平台`)
     } finally { fetching.value = false }
   }
@@ -228,7 +290,7 @@
       ElMessage.success(`导入成功 ${res.imported} 个，跳过 ${res.total - res.imported} 个`)
       importVisible.value = false
       remoteList.value = []
-      selectedItems.value = []
+      selectedSet.value = new Set()
       refreshData()
     } finally { importing.value = false }
   }

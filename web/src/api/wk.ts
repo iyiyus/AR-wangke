@@ -89,6 +89,39 @@ export const updateNotice = (notice: string) =>
 export const setInvite = (params: { yqm: string; yqprice: string }) =>
   request.post({ url: '/api/user/invite', params })
 
+// ===== 聚合登录 / 第三方绑定 =====
+export const getOAuthConfig = () =>
+  request.get<{ enabled: boolean; types: string[] }>({ url: '/api/auth/oauth/config' })
+
+export const getOAuthLoginURL = (params: { type: string; action?: string; redirect?: string }) =>
+  request.get<{ url: string; qrcode?: string; state?: string }>({ url: '/api/auth/oauth/login', params })
+
+export const getOAuthBindStatus = () =>
+  request.get<{ enabled: boolean; types: string[]; bindings: Record<string, { nickname: string; avatar: string }> }>({
+    url: '/api/user/oauth/status'
+  })
+
+export const bindOAuthAccount = (params: { code: string; type?: string }) =>
+  request.post<{ platform: string; nickname: string }>({ url: '/api/user/oauth/bind', params })
+
+export const unbindOAuthAccount = (platform: string) =>
+  request.post({ url: '/api/user/oauth/unbind', params: { platform } })
+
+export const oauthLoginBind = (params: { ticket: string; account: string; pass: string }) =>
+  request.post<{ token: string; user: any }>({
+    url: '/api/auth/oauth/login-bind',
+    params
+  })
+
+export const oauthRegisterBind = (params: {
+  ticket: string
+  name?: string
+  account: string
+  pass: string
+  yqm?: string
+}) =>
+  request.post<{ token: string; user: any }>({ url: '/api/auth/oauth/register-bind', params })
+
 // ===== 平台 =====
 export const getClassAll = () =>
   request.get<Api.Class.Item[]>({ url: '/api/class/all' })

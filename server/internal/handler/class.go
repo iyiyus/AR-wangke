@@ -247,6 +247,8 @@ func ClassBatchImport(c *gin.Context) {
 
 	// 自动创建缺失的分类（远端模式才需要）
 	if len(fenLeiSet) > 0 {
+		// 上游真实分类名，用于命名与修正占位名
+		cateNames := checkorder.FetchRemoteCates(req.HID)
 		ids := make([]int64, 0, len(fenLeiSet))
 		for k := range fenLeiSet {
 			if v, err := strconv.ParseInt(k, 10, 64); err == nil && v > 0 {
@@ -262,12 +264,30 @@ func ClassBatchImport(c *gin.Context) {
 			for _, id := range existIDs {
 				existMap[id] = true
 			}
+			// 已存在但仍是“分类 N”占位名的，改成上游真实名称
+			if len(existIDs) > 0 && len(cateNames) > 0 {
+				var rows []model.FenLei
+				database.DB.Where("id IN ?", existIDs).Find(&rows)
+				for _, r := range rows {
+					name := cateNames[formatInt64(r.ID)]
+					if name == "" {
+						continue
+					}
+					if r.Name == "" || r.Name == fmt.Sprintf("分类 %d", r.ID) {
+						database.DB.Model(&model.FenLei{}).Where("id = ?", r.ID).Update("name", name)
+					}
+				}
+			}
 			toCreate := []model.FenLei{}
 			for _, id := range ids {
 				if !existMap[id] {
+					name := cateNames[formatInt64(id)]
+					if name == "" {
+						name = fmt.Sprintf("分类 %d", id)
+					}
 					toCreate = append(toCreate, model.FenLei{
 						ID:     id,
-						Name:   fmt.Sprintf("分类 %d", id),
+						Name:   name,
 						Sort:   "0",
 						Status: "1",
 						Time:   now,

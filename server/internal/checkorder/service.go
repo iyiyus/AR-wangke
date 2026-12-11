@@ -1,6 +1,7 @@
 package checkorder
 
 import (
+	"fmt"
 	"log"
 	"strconv"
 	"wk-go/internal/database"
@@ -44,7 +45,12 @@ func AddOrder(oid int64) *AddResult {
 	if adp == nil {
 		return &AddResult{Code: -1, Msg: "不支持的平台类型: " + huo.PT}
 	}
-	return adp.Add(&huo, class.Noun, order.School, order.UserAccount, order.Pass, order.KCID, order.KCName)
+	// 上游平台代码与查课保持一致，优先取 GetNoun
+	platform := class.GetNoun
+	if platform == "" {
+		platform = class.Noun
+	}
+	return adp.Add(&huo, platform, order.School, order.UserAccount, order.Pass, order.KCID, order.KCName)
 }
 
 // ProgressByOrder 同步订单进度
@@ -88,6 +94,50 @@ func RetryOrder(oid int64) *RetryResult {
 	return adp.Retry(&huo, order.YID)
 }
 
+// StopOrder 暂停上游订单（仅实现了 StopAdapter 的货源支持）
+func StopOrder(oid int64) *RetryResult {
+	var order model.Order
+	if err := database.DB.First(&order, oid).Error; err != nil {
+		return &RetryResult{Code: -1, Msg: "订单不存在"}
+	}
+	var huo model.HuoYuan
+	if err := database.DB.Where("hid = ?", order.HID).First(&huo).Error; err != nil {
+		return &RetryResult{Code: -1, Msg: "对接货源未配置"}
+	}
+	if order.YID == "" {
+		return &RetryResult{Code: -1, Msg: "订单未对接上游"}
+	}
+	adp, ok := Get(huo.PT).(StopAdapter)
+	if !ok {
+		return &RetryResult{Code: -1, Msg: "该货源不支持暂停"}
+	}
+	return adp.Stop(&huo, order.YID, order.UserAccount)
+}
+
+// FetchRemoteCates 拉取货源分类，返回 分类ID -> 分类名称
+func FetchRemoteCates(huoYuanID int64) map[string]string {
+	out := map[string]string{}
+	var huo model.HuoYuan
+	if err := database.DB.Where("hid = ?", huoYuanID).First(&huo).Error; err != nil {
+		return out
+	}
+	lister, ok := Get(huo.PT).(RemoteCateLister)
+	if !ok {
+		return out
+	}
+	list, err := lister.ListCate(&huo)
+	if err != nil {
+		log.Printf("[getcate] 货源 %d 拉取分类失败: %v", huoYuanID, err)
+		return out
+	}
+	for _, c := range list {
+		if c.ID != "" && c.Name != "" {
+			out[c.ID] = c.Name
+		}
+	}
+	return out
+}
+
 // RemotePlatform 远端平台简略信息
 type RemotePlatform struct {
 	CID     string `json:"cid"`
@@ -104,6 +154,19 @@ func FetchRemotePlatforms(huoYuanID int64) ([]RemotePlatform, error) {
 	var huo model.HuoYuan
 	if err := database.DB.Where("hid = ?", huoYuanID).First(&huo).Error; err != nil {
 		return result, err
+	}
+	// REST 类货源（如爱学习）自行实现商品拉取
+	adp := Get(huo.PT)
+	if adp == nil {
+		return result, fmt.Errorf("不支持的平台类型: %s（后端未更新？请重启）", huo.PT)
+	}
+	if lister, ok := adp.(RemoteLister); ok {
+		list, err := lister.ListRemotePlatforms(&huo)
+		if err != nil {
+			log.Printf("[getclass] 货源 %d 拉取失败: %v", huoYuanID, err)
+			return result, err
+		}
+		return list, nil
 	}
 	url := ensureScheme(huo.URL, "http") + "/api.php?act=getclass"
 	body, err := httpPostForm(url, map[string]string{

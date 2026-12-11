@@ -104,9 +104,21 @@
             <ElFormItem label="开启快捷登录">
               <ElSwitch v-model="conf.login_kg" active-value="1" inactive-value="0" />
             </ElFormItem>
-            <ElFormItem label="彩虹聚合登录地址"><ElInput v-model="conf.login_apiurl" /></ElFormItem>
+            <ElFormItem label="彩虹聚合登录地址">
+              <ElInput v-model="conf.login_apiurl" placeholder="如 https://u.cccyun.cc" />
+            </ElFormItem>
             <ElFormItem label="应用ID"><ElInput v-model="conf.login_appid" /></ElFormItem>
             <ElFormItem label="应用KEY"><ElInput v-model="conf.login_appkey" /></ElFormItem>
+            <ElFormItem label="登录方式">
+              <div class="w-full">
+                <ElSelect v-model="loginTypes" multiple collapse-tags placeholder="选择登录页展示的登录方式" style="width: 100%">
+                  <ElOption v-for="p in oauthPlatformOptions" :key="p.key" :label="p.name" :value="p.key" />
+                </ElSelect>
+                <div class="text-g-500 text-xs mt-1">
+                  登录页与个人中心按此展示；需在彩虹聚合登录后台同时开启对应渠道。回调地址为 站点域名/api/auth/oauth/callback。
+                </div>
+              </div>
+            </ElFormItem>
           </ElForm>
         </ElTabPane>
 
@@ -165,10 +177,14 @@
   import { ref, onMounted } from 'vue'
   import { ElMessage } from 'element-plus'
   import { getAdminConfig, saveAdminConfig, syncTaowa } from '@/api/wk'
+  import { OAUTH_PLATFORMS } from '@/utils/oauth'
 
   defineOptions({ name: 'WkAdminConfig' })
 
   const loading = ref(false)
+  const oauthPlatformOptions = OAUTH_PLATFORMS
+  // 聚合登录方式（后台存逗号分隔字符串，界面用数组）
+  const loginTypes = ref<string[]>([])
   const uploadHeaders = { Authorization: 'Bearer ' + (localStorage.getItem('sys-v3.0.1-user') ? JSON.parse(localStorage.getItem('sys-v3.0.1-user')).accessToken : '') }
   const onLogoSuccess = (res: any) => {
     if (res?.data?.url) conf.logo = res.data.url
@@ -195,10 +211,15 @@
     return JSON.stringify(arr)
   }
 
+  const applyLoginTypes = (raw?: string) => {
+    loginTypes.value = (raw || '').split(',').map(s => s.trim()).filter(Boolean)
+  }
+
   const handleSave = async () => {
     saving.value = true
     try {
       conf.value.daka_url_list = urlsTextToJson(dakaUrlsText.value)
+      conf.value.login_types = loginTypes.value.join(',')
       await saveAdminConfig(conf.value)
       ElMessage.success('保存成功')
     } finally { saving.value = false }
@@ -212,6 +233,7 @@
       ElMessage.success(`同步完成：盖章分类ID=${d.gz_fenlei_id||'-'}，新增商品${d.gz_count||0}个；病历分类ID=${d.bl_fenlei_id||'-'}，新增商品${d.bl_count||0}个`)
       conf.value = await getAdminConfig()
       dakaUrlsText.value = urlsJsonToText(conf.value.daka_url_list || '')
+      applyLoginTypes(conf.value.login_types)
     } catch (e: any) {
       ElMessage.error(e?.message || '同步失败')
     } finally { syncing.value = false }
@@ -222,6 +244,7 @@
     try {
       conf.value = await getAdminConfig()
       dakaUrlsText.value = urlsJsonToText(conf.value.daka_url_list || '')
+      applyLoginTypes(conf.value.login_types)
     }
     finally { loading.value = false }
   })

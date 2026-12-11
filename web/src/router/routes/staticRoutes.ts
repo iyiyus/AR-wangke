@@ -59,6 +59,18 @@ export const staticRoutes: AppRouteRecordRaw[] = [
     meta: { title: '重置密码', isHideTab: true }
   },
   {
+    path: '/auth/oauth-success',
+    name: 'OAuthSuccess',
+    component: () => import('@views/auth/oauth-success/index.vue'),
+    meta: { title: '第三方登录', isHideTab: true }
+  },
+  {
+    path: '/auth/oauth-bind',
+    name: 'OAuthBind',
+    component: () => import('@views/auth/oauth-bind/index.vue'),
+    meta: { title: '绑定第三方账号', isHideTab: true }
+  },
+  {
     path: '/privacy-policy',
     name: 'PrivacyPolicy',
     component: () => import('@views/privacy/index.vue'),

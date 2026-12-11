@@ -6,3 +6,5 @@ dist/
 install.lock
 .env
 uploads/
+
+dist.zip

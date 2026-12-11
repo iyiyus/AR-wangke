@@ -66,6 +66,21 @@ type DetailedRetryer interface {
 	RetryByOrder(huo *model.HuoYuan, o *model.Order) *RetryResult
 }
 
+// RemoteLister 可选扩展接口：REST 类货源自行实现商品拉取（不走 /api.php?act=getclass）
+type RemoteLister interface {
+	ListRemotePlatforms(huo *model.HuoYuan) ([]RemotePlatform, error)
+}
+
+// RemoteCateLister 可选扩展接口：拉取上游分类（用于导入时补全分类名称）
+type RemoteCateLister interface {
+	ListCate(huo *model.HuoYuan) ([]RemoteCate, error)
+}
+
+// StopAdapter 可选扩展接口：暂停上游订单
+type StopAdapter interface {
+	Stop(huo *model.HuoYuan, yid, username string) *RetryResult
+}
+
 // 已注册的适配器
 var adapters = map[string]Adapter{}
 

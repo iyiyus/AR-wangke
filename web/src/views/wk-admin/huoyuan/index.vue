@@ -24,6 +24,7 @@
             <ElOption label="29s (HTTPS) 标准网课" value="29s" />
             <ElOption label="小月 xy" value="xy" />
             <ElOption label="oligei / benz" value="oligei" />
+            <ElOption label="爱学习" value="aixuexi" />
             <ElOption label="哥斯拉 2.0" value="gsl2.0" />
             <ElOption label="网课联盟 (考试)" value="wklm" />
             <ElOption label="网课联盟 (不考试)" value="wklmbks" />

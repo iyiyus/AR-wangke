@@ -36,6 +36,7 @@ func InitWithDSN(dsn string) error {
 		&model.Order{},
 		&model.Class{},
 		&model.FenLei{},
+		&model.UserOAuth{},
 	)
 
 	return nil

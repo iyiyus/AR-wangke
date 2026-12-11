@@ -82,6 +82,24 @@
               </ElButton>
             </div>
 
+            <div v-if="oauthPlatforms.length" class="mt-6">
+              <div class="oauth-divider"><span>第三方登录</span></div>
+              <div class="oauth-list">
+                <button
+                  v-for="p in oauthPlatforms"
+                  :key="p.key"
+                  type="button"
+                  class="oauth-item"
+                  :style="{ '--brand': p.color }"
+                  :disabled="oauthLoading"
+                  @click="handleOAuthLogin(p.key)"
+                >
+                  <span class="oauth-dot"></span>
+                  {{ p.name }}
+                </button>
+              </div>
+            </div>
+
             <div class="mt-5 text-sm text-gray-600">
               <span>{{ $t('login.noAccount') }}</span>
               <RouterLink class="text-theme" :to="{ name: 'Register' }">{{
@@ -100,8 +118,9 @@
   import { useUserStore } from '@/store/modules/user'
   import { useI18n } from 'vue-i18n'
   import { HttpError } from '@/utils/http/error'
-  import { login } from '@/api/wk'
-  import { ElNotification, ElMessageBox, type FormInstance, type FormRules } from 'element-plus'
+  import { login, getOAuthConfig, getOAuthLoginURL } from '@/api/wk'
+  import { oauthPlatformList, type OAuthPlatformMeta } from '@/utils/oauth'
+  import { ElNotification, ElMessage, ElMessageBox, type FormInstance, type FormRules } from 'element-plus'
   import { useSettingStore } from '@/store/modules/setting'
 
   defineOptions({ name: 'Login' })
@@ -137,6 +156,41 @@
   }))
 
   const loading = ref(false)
+
+  // 第三方登录
+  const oauthPlatforms = ref<OAuthPlatformMeta[]>([])
+  const oauthLoading = ref(false)
+
+  const loadOAuthConfig = async () => {
+    try {
+      const cfg: any = await getOAuthConfig()
+      oauthPlatforms.value = cfg?.enabled ? oauthPlatformList(cfg.types || []) : []
+    } catch {
+      oauthPlatforms.value = []
+    }
+  }
+
+  const handleOAuthLogin = async (type: string) => {
+    if (oauthLoading.value) return
+    oauthLoading.value = true
+    try {
+      const res: any = await getOAuthLoginURL({ type })
+      if (!res?.url) throw new Error('获取登录地址失败')
+      window.location.href = res.url
+    } catch (e: any) {
+      ElMessage.error(e?.message || '获取登录地址失败')
+      oauthLoading.value = false
+    }
+  }
+
+  onMounted(() => {
+    loadOAuthConfig()
+    const oauthError = route.query.oauth_error as string
+    if (oauthError) {
+      ElMessage.error(oauthError)
+      router.replace({ path: route.path, query: {} })
+    }
+  })
 
   // 登录
   const handleSubmit = async () => {
@@ -244,6 +298,63 @@
   :deep(.el-select__wrapper) {
     height: 40px !important;
   }
+
+  .oauth-divider {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    color: var(--el-text-color-secondary);
+    font-size: 12px;
+  }
+
+  .oauth-divider::before,
+  .oauth-divider::after {
+    content: '';
+    flex: 1;
+    height: 1px;
+    background: var(--el-border-color-lighter);
+  }
+
+  .oauth-list {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 10px;
+    margin-top: 14px;
+  }
+
+  .oauth-item {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 0 14px;
+    height: 36px;
+    border-radius: 999px;
+    border: 1px solid var(--el-border-color);
+    background: var(--el-bg-color);
+    color: var(--el-text-color-primary);
+    font-size: 13px;
+    cursor: pointer;
+    transition: all 0.2s;
+  }
+
+  .oauth-item:hover {
+    border-color: var(--brand);
+    color: var(--brand);
+    transform: translateY(-1px);
+  }
+
+  .oauth-item:disabled {
+    opacity: 0.6;
+    cursor: not-allowed;
+  }
+
+  .oauth-dot {
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    background: var(--brand);
+  }
+
   @media (max-width: 768px) {
     :deep(.login-left-view) { display: none !important; }
     input { font-size: 16px !important; }

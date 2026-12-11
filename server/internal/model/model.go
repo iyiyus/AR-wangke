@@ -32,6 +32,20 @@ type User struct {
 
 func (User) TableName() string { return "qingka_wangke_user" }
 
+// UserOAuth 第三方账号绑定表（聚合登录）
+type UserOAuth struct {
+	ID         int64  `gorm:"primaryKey;autoIncrement;column:id" json:"id"`
+	UID        int64  `gorm:"column:uid;index" json:"uid"`
+	Platform   string `gorm:"column:platform;index" json:"platform"`
+	SocialUID  string `gorm:"column:social_uid" json:"social_uid"`
+	Nickname   string `gorm:"column:nickname" json:"nickname"`
+	Avatar     string `gorm:"column:avatar" json:"avatar"`
+	AddTime    string `gorm:"column:addtime" json:"addtime"`
+	UpdateTime string `gorm:"column:updatetime" json:"updatetime"`
+}
+
+func (UserOAuth) TableName() string { return "qingka_wangke_user_oauth" }
+
 // Order 订单表
 type Order struct {
 	OID                    int64  `gorm:"primaryKey;column:oid" json:"oid"`

@@ -89,6 +89,7 @@ declare namespace Api {
       active: string
       faceimg: string
       nickname: string
+      email?: string
     }
   }
 

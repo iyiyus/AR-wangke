@@ -2,6 +2,7 @@ package handler
 
 import (
 	"fmt"
+	"log"
 	"strconv"
 	"strings"
 	"time"
@@ -194,6 +195,12 @@ func OrderCancel(c *gin.Context) {
 	if uidInt != 1 && order.UID != uidInt {
 		Fail(c, "无权操作")
 		return
+	}
+	// 已对接上游的订单先通知货源暂停，避免取消后继续刷课
+	if order.DockStatus == "1" && order.YID != "" {
+		if res := checkorder.StopOrder(order.OID); res.Code != 1 {
+			log.Printf("[cancel] 订单 %d 上游暂停失败: %s", order.OID, res.Msg)
+		}
 	}
 	database.DB.Model(&order).Updates(map[string]interface{}{
 		"status": "已取消", "dockstatus": "4",

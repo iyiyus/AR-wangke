@@ -43,6 +43,13 @@ func Setup(r *gin.Engine) {
 		auth.POST("/register", handler.Register)
 		auth.POST("/forget-password", handler.ForgetPassword)
 		auth.POST("/reset-password", handler.ResetPassword)
+
+		// 聚合登录（第三方登录/注册绑定）
+		auth.GET("/oauth/config", handler.OAuthConfig)
+		auth.GET("/oauth/login", handler.OAuthLogin)
+		auth.GET("/oauth/callback", handler.OAuthCallback)
+		auth.POST("/oauth/login-bind", handler.OAuthLoginBind)
+		auth.POST("/oauth/register-bind", handler.OAuthRegisterBind)
 	}
 
 	// 需要登录
@@ -58,6 +65,9 @@ func Setup(r *gin.Engine) {
 		api.POST("/user/notice", handler.UpdateNotice)
 		api.POST("/user/invite", handler.SetInvite)
 		api.GET("/user/boss/:uid", handler.GetBossInfo)
+		api.GET("/user/oauth/status", handler.OAuthBindStatus)
+		api.POST("/user/oauth/bind", handler.OAuthBind)
+		api.POST("/user/oauth/unbind", handler.OAuthUnbind)
 
 		// 订单
 		api.GET("/order/list", handler.OrderList)

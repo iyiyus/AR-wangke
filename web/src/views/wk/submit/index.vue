@@ -1,12 +1,13 @@
 <template>
   <div class="submit-page">
     <!-- 1. 课程分类 -->
-    <div class="art-card p-5 mb-5">
+    <div v-loading="fenLeiLoading" element-loading-text="分类加载中..." class="art-card p-5 mb-5">
       <div class="flex-cb mb-3">
         <h4 class="font-bold">① 课程分类</h4>
         <span class="text-g-500 text-sm">余额：<span class="text-theme font-bold">¥ {{ userInfo.money?.toFixed(2) }}</span></span>
       </div>
-      <div class="flex flex-wrap gap-2">
+      <div v-if="fenLeiLoading" class="text-g-500 text-sm">分类加载中...</div>
+      <div v-else class="flex flex-wrap gap-2">
         <ElTag :type="filter.fenlei === '' ? 'primary' : 'info'" :effect="filter.fenlei === '' ? 'dark' : 'plain'"
           class="!cursor-pointer" @click="onFenLeiChange('')">全部</ElTag>
         <ElTag v-for="f in fenLeiList" :key="f.id"
@@ -17,7 +18,7 @@
     </div>
 
     <!-- 2. 课程平台 -->
-    <div class="art-card p-5 mb-5">
+    <div v-loading="classesLoading" element-loading-text="课程平台加载中..." class="art-card p-5 mb-5">
       <div class="flex-cb mb-3">
         <h4 class="font-bold">② 课程平台</h4>
         <ElInput v-model="search" placeholder="搜索平台" clearable size="small" style="width:240px">
@@ -32,7 +33,8 @@
         <ElButton size="small" link @click="filter.cid = undefined">清除</ElButton>
       </div>
       <div class="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-4 xl:grid-cols-5 gap-2 max-h-72 overflow-auto">
-        <div v-if="!filteredClasses.length" class="col-span-full p-6 text-center text-g-500">无匹配平台</div>
+        <div v-if="classesLoading" class="col-span-full p-6 text-center text-g-500">课程平台加载中...</div>
+        <div v-else-if="!filteredClasses.length" class="col-span-full p-6 text-center text-g-500">无匹配平台</div>
         <div v-for="c in filteredClasses" :key="c.cid"
           class="px-3 py-2 cursor-pointer rounded-md border border-g-300 duration-200 hover:border-theme hover:bg-theme/5"
           :class="{ '!border-theme bg-theme/10': filter.cid === c.cid }"
@@ -120,6 +122,8 @@
   const userinfo = ref('')
   const querying = ref(false)
   const submitting = ref(false)
+  const classesLoading = ref(true)
+  const fenLeiLoading = ref(true)
 
   interface QueryRow {
     userinfo: string
@@ -272,8 +276,15 @@
   }
 
   onMounted(async () => {
-    [classes.value, fenLeiList.value, userInfo.value] = await Promise.all([
-      getClassAll(), getFenLeiList(), getUserInfo()
-    ])
+    classesLoading.value = true
+    fenLeiLoading.value = true
+    try {
+      ;[classes.value, fenLeiList.value, userInfo.value] = await Promise.all([
+        getClassAll(), getFenLeiList(), getUserInfo()
+      ])
+    } finally {
+      classesLoading.value = false
+      fenLeiLoading.value = false
+    }
   })
 </script>

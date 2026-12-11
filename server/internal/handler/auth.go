@@ -88,75 +88,77 @@ func Register(c *gin.Context) {
 		return
 	}
 
-	// 邀请码必填
-	if req.YQM == "" {
-		Fail(c, "邀请码不能为空")
+	user, msg := createUserWithInvite(req.Name, req.Account, req.Pass, req.YQM, req.Email, c.ClientIP())
+	if msg != "" {
+		Fail(c, msg)
 		return
+	}
+	_ = user
+	OK(c, nil)
+}
+
+// createUserWithInvite 按邀请码规则创建用户，返回错误提示（空串表示成功）
+func createUserWithInvite(name, account, pass, yqm, email, ip string) (*model.User, string) {
+	// 邀请码必填
+	if yqm == "" {
+		return nil, "邀请码不能为空"
 	}
 
 	var count int64
-	database.DB.Model(&model.User{}).Where("user = ?", req.Account).Count(&count)
+	database.DB.Model(&model.User{}).Where("user = ?", account).Count(&count)
 	if count > 0 {
-		Fail(c, "账号已存在")
-		return
+		return nil, "账号已存在"
 	}
 
 	var cfgYQZC model.Config
 	database.DB.Where("v = ?", "user_yqzc").First(&cfgYQZC)
 	if cfgYQZC.K == "0" {
-		Fail(c, "系统未开启邀请码注册")
-		return
+		return nil, "系统未开启邀请码注册"
 	}
 
 	var inviter model.User
-	if err := database.DB.Where("yqm = ?", req.YQM).First(&inviter).Error; err != nil {
-		Fail(c, "邀请码无效")
-		return
+	if err := database.DB.Where("yqm = ?", yqm).First(&inviter).Error; err != nil {
+		return nil, "邀请码无效"
 	}
 	if inviter.YQPrice == "" {
-		Fail(c, "邀请人未设置邀请费率，无法注册")
-		return
+		return nil, "邀请人未设置邀请费率，无法注册"
 	}
-	if len(req.Pass) < 6 {
-		Fail(c, "密码至少6位")
-		return
+	if len(pass) < 6 {
+		return nil, "密码至少6位"
 	}
 	uuid_ := inviter.UID
 
-	ip := c.ClientIP()
 	// 同 IP 每日注册限制 50
 	var ipCount int64
 	database.DB.Model(&model.User{}).
 		Where("ip = ? AND addtime LIKE ?", ip, time.Now().Format("2006-01-02")+"%").
 		Count(&ipCount)
 	if ipCount >= 50 {
-		Fail(c, "该IP今日注册次数已达上限")
-		return
+		return nil, "该IP今日注册次数已达上限"
 	}
 
 	now := time.Now().Format("2006-01-02 15:04:05")
 	faceimg := ""
-	if req.Account != "" && len(req.Account) >= 5 && len(req.Account) <= 11 {
-		faceimg = fmt.Sprintf("http://q.qlogo.cn/headimg_dl?dst_uin=%s&spec=100&img_type=jpg", req.Account)
+	if len(account) >= 5 && len(account) <= 11 {
+		faceimg = fmt.Sprintf("http://q.qlogo.cn/headimg_dl?dst_uin=%s&spec=100&img_type=jpg", account)
 	}
 	user := model.User{
 		UUID:     uuid_,
-		User:     req.Account,
-		Pass:     req.Pass,
-		Name:     req.Name,
+		User:     account,
+		Pass:     pass,
+		Name:     name,
 		AddPrice: parsePrice(inviter.YQPrice),
 		Key:      "0",
 		AddTime:  now,
 		IP:       ip,
 		Active:   "1",
 		FaceImg:  faceimg,
-		Email:    req.Email,
+		Email:    email,
 	}
 	if err := database.DB.Create(&user).Error; err != nil {
-		Fail(c, "注册失败")
-		return
+		return nil, "注册失败"
 	}
-	OK(c, nil)
+	return &user, ""
 }
 
 // GET /api/user/info
@@ -382,4 +384,3 @@ func UpdateEmail(c *gin.Context) {
 	database.DB.Model(&model.User{}).Where("uid = ?", uidVal).Update("email", body.Email)
 	OK(c, gin.H{"msg": "邮箱更新成功", "email": body.Email})
 }
-

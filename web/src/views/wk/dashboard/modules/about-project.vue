@@ -21,9 +21,13 @@
 </template>
 
 <script setup lang="ts">
+  import { computed, onMounted } from 'vue'
   import AppConfig from '@/config'
+  import { siteConfig, loadSiteConfig } from '@/store/modules/site'
 
-  const systemName = AppConfig.systemInfo.name
+  const systemName = computed(() => siteConfig.sitename || AppConfig.systemInfo.name)
+
+  onMounted(() => { loadSiteConfig() })
 
   const linkList = [
     { label: '提交任务', url: '/wk/submit' },

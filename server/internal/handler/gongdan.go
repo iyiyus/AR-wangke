@@ -30,9 +30,15 @@ func GongDanList(c *gin.Context) {
 		db = db.Where("state = ?", state)
 	}
 	var total int64
-	db.Count(&total)
+	if err := db.Count(&total).Error; err != nil {
+		Fail(c, "查询工单失败")
+		return
+	}
 	var list []model.GongDan
-	db.Order("gid DESC").Offset((page - 1) * pageSize).Limit(pageSize).Find(&list)
+	if err := db.Order("gid DESC").Offset((page - 1) * pageSize).Limit(pageSize).Find(&list).Error; err != nil {
+		Fail(c, "查询工单失败")
+		return
+	}
 	PageResult(c, list, total, page, pageSize)
 }
 
@@ -55,14 +61,17 @@ func GongDanAdd(c *gin.Context) {
 		Region:  req.Region,
 		Title:   req.Title,
 		Content: req.Content,
-		State:   "待回复",
+		State:   "待处理",
 		AddTime: time.Now().Format("2006-01-02 15:04:05"),
 	}
-	database.DB.Create(&gd)
+	if err := database.DB.Create(&gd).Error; err != nil {
+		Fail(c, "提交失败，请稍后重试")
+		return
+	}
 	OK(c, nil)
 }
 
-// POST /api/gongdan/toanswer  用户追答（state 回到待回复）
+// POST /api/gongdan/toanswer  用户追答（state 回到待处理）
 func GongDanToAnswer(c *gin.Context) {
 	uid, _ := c.Get("uid")
 	uidInt := uid.(int64)
@@ -83,14 +92,17 @@ func GongDanToAnswer(c *gin.Context) {
 		Fail(c, "无权操作")
 		return
 	}
-	database.DB.Model(&gd).Updates(map[string]interface{}{
+	if err := database.DB.Model(&gd).Updates(map[string]interface{}{
 		"content": gd.Content + "\n[追答] " + req.Content,
-		"state":   "待回复",
-	})
+		"state":   "待处理",
+	}).Error; err != nil {
+		Fail(c, "追答失败，请稍后重试")
+		return
+	}
 	OK(c, nil)
 }
 
-// POST /api/gongdan/reply  管理员回复（state：已回复/已驳回/已关闭/不做处理）
+// POST /api/gongdan/reply  管理员回复（state：已解决/已驳回/已关闭/不做处理）
 func GongDanReply(c *gin.Context) {
 	var req struct {
 		GID    int64  `json:"gid" binding:"required"`
@@ -105,9 +117,12 @@ func GongDanReply(c *gin.Context) {
 	if req.State != "" {
 		updates["state"] = req.State
 	} else {
-		updates["state"] = "已回复"
+		updates["state"] = "已解决"
 	}
-	database.DB.Model(&model.GongDan{}).Where("gid = ?", req.GID).Updates(updates)
+	if err := database.DB.Model(&model.GongDan{}).Where("gid = ?", req.GID).Updates(updates).Error; err != nil {
+		Fail(c, "回复失败，请稍后重试")
+		return
+	}
 	OK(c, nil)
 }
 
@@ -121,6 +136,9 @@ func GongDanState(c *gin.Context) {
 		Fail(c, "参数错误")
 		return
 	}
-	database.DB.Model(&model.GongDan{}).Where("gid = ?", req.GID).Update("state", req.State)
+	if err := database.DB.Model(&model.GongDan{}).Where("gid = ?", req.GID).Update("state", req.State).Error; err != nil {
+		Fail(c, "操作失败，请稍后重试")
+		return
+	}
 	OK(c, nil)
 }

@@ -74,9 +74,9 @@ CREATE TABLE `qingka_wangke_gongdan` (
   `oid` int(11) NOT NULL COMMENT '订单ID',
   `region` varchar(255) COLLATE utf8_unicode_ci NOT NULL COMMENT '工单类型',
   `title` varchar(255) COLLATE utf8_unicode_ci NOT NULL DEFAULT '暂无标题' COMMENT '工单标题',
-  `content` varchar(255) COLLATE utf8_unicode_ci NOT NULL COMMENT '工单内容',
-  `answer` varchar(255) COLLATE utf8_unicode_ci NOT NULL COMMENT '工单回复',
-  `state` varchar(11) COLLATE utf8_unicode_ci NOT NULL COMMENT '工单状态',
+  `content` text COLLATE utf8_unicode_ci NOT NULL COMMENT '工单内容',
+  `answer` text COLLATE utf8_unicode_ci NOT NULL COMMENT '工单回复',
+  `state` varchar(32) COLLATE utf8_unicode_ci NOT NULL COMMENT '工单状态',
   `addtime` varchar(255) COLLATE utf8_unicode_ci NOT NULL COMMENT '添加时间',
   PRIMARY KEY (`gid`) USING BTREE
 ) ENGINE=MyISAM DEFAULT CHARSET=utf8 COLLATE=utf8_unicode_ci ROW_FORMAT=DYNAMIC;

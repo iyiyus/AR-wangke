@@ -176,8 +176,8 @@ type GongDan struct {
 	OID     int64  `gorm:"column:oid" json:"oid"`
 	Region  string `gorm:"column:region" json:"region"`
 	Title   string `gorm:"column:title" json:"title"`
-	Content string `gorm:"column:content" json:"content"`
-	Answer  string `gorm:"column:answer" json:"answer"`
+	Content string `gorm:"column:content;type:text" json:"content"`
+	Answer  string `gorm:"column:answer;type:text" json:"answer"`
 	State   string `gorm:"column:state" json:"state"`
 	AddTime string `gorm:"column:addtime" json:"addtime"`
 }

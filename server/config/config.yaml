@@ -1,18 +1,15 @@
-server:
-  port: 8080
-  mode: debug
-
-database:
-  host: localhost
-  port: 3306
-  user: root
-  password: yuchen
-  dbname: wk
-  charset: utf8mb4
-
-jwt:
-  secret: wk-go-secret-2024
-  expire: 72h
-
 admin:
-  verify_password: "123456"
+    verify_password: admin123
+database:
+    charset: utf8mb4
+    dbname: wk
+    host: 127.0.0.1
+    password: yuchen
+    port: 3306
+    user: root
+jwt:
+    expire: 72h
+    secret: wk-go-secret-2024
+server:
+    mode: debug
+    port: 8080

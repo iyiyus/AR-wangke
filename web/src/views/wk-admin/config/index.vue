@@ -147,15 +147,10 @@
         <ElTabPane label="实习打卡对接">
           <ElForm :model="conf" label-width="170px" class="max-w-2xl">
             <ElAlert type="info" :closable="false" class="!mb-4"
-              title="实习打卡对接（daka / TaiShan）。填写源台账号与 token 后即可下单测试。" />
-            <ElFormItem label="源台账号"><ElInput v-model="conf.daka_admin" placeholder="您的TaiShan账号" /></ElFormItem>
-            <ElFormItem label="源台 Token"><ElInput v-model="conf.daka_token" placeholder="您的token" /></ElFormItem>
-            <ElFormItem label="版本号"><ElInput v-model="conf.daka_ts_version" placeholder="260901" /></ElFormItem>
-            <ElFormItem label="源台地址">
-              <ElInput v-model="dakaUrlsText" type="textarea" :rows="4"
-                placeholder="每行一个地址，例如：&#10;http://location.copilotai.top:4007/copilot/&#10;http://82.156.247.209:4007/copilot/" />
-              <div class="text-g-500 text-xs mt-1">每行填一个源台地址，保存时自动转换格式。多个地址会依次尝试，用于故障切换。</div>
-            </ElFormItem>
+              title="实习打卡对接。填写源台地址与账号密码后即可使用，登录 token 由系统自动获取并缓存。" />
+            <ElFormItem label="源台地址"><ElInput v-model="conf.daka_qywk_base" placeholder="例如：https://your-domain.com" /></ElFormItem>
+            <ElFormItem label="源台账号"><ElInput v-model="conf.daka_qywk_user" placeholder="源台登录账号" /></ElFormItem>
+            <ElFormItem label="源台密码"><ElInput v-model="conf.daka_qywk_pass" type="password" show-password placeholder="源台登录密码" /></ElFormItem>
             <ElFormItem label="删单是否退款">
               <ElSelect v-model="conf.daka_del_return" style="width: 120px">
                 <ElOption label="是" value="true" />
@@ -193,23 +188,6 @@
   const saving = ref(false)
   const syncing = ref(false)
   const conf = ref<Record<string, string>>({})
-  // 源台地址：界面上按“每行一个”编辑，保存时转回 JSON 数组字符串
-  const dakaUrlsText = ref('')
-
-  // JSON 数组字符串 -> 多行文本（兼容旧数据：已是纯文本则原样显示）
-  const urlsJsonToText = (raw: string): string => {
-    if (!raw) return ''
-    try {
-      const arr = JSON.parse(raw)
-      if (Array.isArray(arr)) return arr.filter(u => typeof u === 'string' && u.trim()).join('\n')
-    } catch { /* 非 JSON，按纯文本处理 */ }
-    return raw
-  }
-  // 多行文本 -> JSON 数组字符串（过滤空行、去掉首尾空格）
-  const urlsTextToJson = (text: string): string => {
-    const arr = text.split(/\r?\n/).map(u => u.trim()).filter(Boolean)
-    return JSON.stringify(arr)
-  }
 
   const applyLoginTypes = (raw?: string) => {
     loginTypes.value = (raw || '').split(',').map(s => s.trim()).filter(Boolean)
@@ -218,7 +196,6 @@
   const handleSave = async () => {
     saving.value = true
     try {
-      conf.value.daka_url_list = urlsTextToJson(dakaUrlsText.value)
       conf.value.login_types = loginTypes.value.join(',')
       await saveAdminConfig(conf.value)
       ElMessage.success('保存成功')
@@ -232,7 +209,6 @@
       const d = res?.data || {}
       ElMessage.success(`同步完成：盖章分类ID=${d.gz_fenlei_id||'-'}，新增商品${d.gz_count||0}个；病历分类ID=${d.bl_fenlei_id||'-'}，新增商品${d.bl_count||0}个`)
       conf.value = await getAdminConfig()
-      dakaUrlsText.value = urlsJsonToText(conf.value.daka_url_list || '')
       applyLoginTypes(conf.value.login_types)
     } catch (e: any) {
       ElMessage.error(e?.message || '同步失败')
@@ -243,7 +219,6 @@
     loading.value = true
     try {
       conf.value = await getAdminConfig()
-      dakaUrlsText.value = urlsJsonToText(conf.value.daka_url_list || '')
       applyLoginTypes(conf.value.login_types)
     }
     finally { loading.value = false }

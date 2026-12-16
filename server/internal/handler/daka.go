@@ -10,6 +10,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/gin-gonic/gin"
@@ -19,13 +20,18 @@ import (
 )
 
 /* ============================================================
- * daka 实习打卡对接（对应 PHP 对接包 sxdk/api.php）
+ * daka 实习打卡对接
+ * 源台：奇营学习 qywk.top（/api/v1/sxdk/* 协议）
  * 配置项（config 表，管理员在系统设置填写）：
- *   daka_token      源台 token（默认 "您的token"）
- *   daka_admin      源台账号（默认 "您的TaiShan账号"）
- *   daka_ts_version 版本号（默认 260901）
- *   daka_url_list   源台地址 JSON 数组
+ *   daka_qywk_base  源台地址（默认 https://qywk.top）
+ *   daka_qywk_user  源台登录账号（user 字段）
+ *   daka_qywk_pass  源台登录密码（pass 字段）
  *   daka_del_return 删除订单是否退款（true/false，默认 true）
+ * 说明：运行时用账号密码登录源台换取 token 并缓存（过期自动重登），
+ *       所有 /sxdk/* 请求都带 Bearer token。源台成功码为 1，
+ *       在 dakaPost 出口统一转换为内部约定的 0，保持上层逻辑不变。
+ * 旧版 TaiShan 配置（daka_admin/daka_token/daka_ts_version/daka_url_list）
+ *   保留兼容但不再使用。
  * ============================================================ */
 
 // ---------- 配置 ----------
@@ -38,20 +44,70 @@ func dakaConf(key, def string) string {
 	return def
 }
 
-func dakaURLList() []string {
-	s := dakaConf("daka_url_list", "")
-	if s == "" {
-		return []string{
-			"http://location.copilotai.top:4007/copilot/",
-			"http://82.156.247.209:4007/copilot/",
-			"http://location.tspost.top:4007/copilot/",
-		}
+func dakaBaseURL() string {
+	// 源台地址完全由管理员在后台配置，不提供硬编码默认值
+	s := strings.TrimSpace(dakaConf("daka_qywk_base", ""))
+	return strings.TrimRight(s, "/")
+}
+
+// 源台 token 缓存（进程内），过期后自动重新登录
+var (
+	dakaTokenMu    sync.Mutex
+	dakaTokenCache string
+	dakaTokenExp   time.Time
+)
+
+// dakaLogin 用配置的账号密码登录源台，返回 token
+func dakaLogin() (string, error) {
+	base := dakaBaseURL()
+	user := dakaConf("daka_qywk_user", "")
+	pass := dakaConf("daka_qywk_pass", "")
+	if base == "" {
+		return "", fmt.Errorf("源台地址未配置，请在后台填写")
 	}
-	var list []string
-	if json.Unmarshal([]byte(s), &list) != nil || len(list) == 0 {
-		return []string{"http://location.copilotai.top:4007/copilot/"}
+	if user == "" || pass == "" {
+		return "", fmt.Errorf("源台账号或密码未配置")
 	}
-	return list
+	body, _ := json.Marshal(gin.H{"user": user, "pass": pass})
+	client := &http.Client{Timeout: 30 * time.Second}
+	req, err := http.NewRequest("POST", base+"/api/v1/auth/login", bytes.NewReader(body))
+	if err != nil {
+		return "", err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := client.Do(req)
+	if err != nil {
+		return "", err
+	}
+	defer resp.Body.Close()
+	respBody, _ := io.ReadAll(resp.Body)
+	var decoded struct {
+		Code int    `json:"code"`
+		Msg  string `json:"msg"`
+		Data struct {
+			Token string `json:"token"`
+		} `json:"data"`
+	}
+	if json.Unmarshal(respBody, &decoded) != nil || decoded.Code != 1 || decoded.Data.Token == "" {
+		return "", fmt.Errorf("源台登录失败: %s", decoded.Msg)
+	}
+	return decoded.Data.Token, nil
+}
+
+// dakaGetToken 返回可用 token（缓存 30 分钟，失败时强制重登）
+func dakaGetToken(force bool) (string, error) {
+	dakaTokenMu.Lock()
+	defer dakaTokenMu.Unlock()
+	if !force && dakaTokenCache != "" && time.Now().Before(dakaTokenExp) {
+		return dakaTokenCache, nil
+	}
+	tok, err := dakaLogin()
+	if err != nil {
+		return "", err
+	}
+	dakaTokenCache = tok
+	dakaTokenExp = time.Now().Add(30 * time.Minute)
+	return tok, nil
 }
 
 // 倍率前单价（元/天），各平台单独改
@@ -155,75 +211,146 @@ func dakaWlog(uid int64, title, msg string, money float64) {
 
 // ---------- 源台通信（移植 sendPostRequest）----------
 
+// dakaActionPath 把内部 action 名映射到新源台 /api/v1/sxdk/* 路径
+func dakaActionPath(action string) (path string, method string) {
+	m := map[string]string{
+		"price":           "/sxdk/price",
+		"notice":          "/sxdk/notice",
+		"order":           "/sxdk/list",
+		"addOrder":        "/sxdk/add",
+		"editOrder":       "/sxdk/edit",
+		"selectOrderById": "/sxdk/list",
+		"deleteOrder":     "/sxdk/delete",
+		"getLog":          "/sxdk/log",
+		"nowCheck":        "/sxdk/now-check",
+		"searchPhoneInfo": "/sxdk/search-phone",
+		"buPapers":        "/sxdk/papers",
+		"papers":          "/sxdk/papers",
+		"poi":             "/sxdk/poi",
+		"setCheckCode":    "/sxdk/check-code",
+		"checkCode":       "/sxdk/check-code",
+		"setHolidayCode":  "/sxdk/holiday",
+		"holiday":         "/sxdk/holiday",
+		"getWxPush":       "/sxdk/wxpush",
+		"wxpush":          "/sxdk/wxpush",
+		"setWxPush":       "/sxdk/showdoc",
+		"bindWx":          "/sxdk/bind-wx",
+		"asyncTask":       "/sxdk/async-task",
+		"commentList":     "/sxdk/comment/list",
+		"commentAdd":      "/sxdk/comment/add",
+		"sourceOrder":     "/sxdk/source-order",
+		"meta":            "/sxdk/meta",
+		"userrow":         "/sxdk/userrow",
+	}
+	if p, ok := m[action]; ok {
+		return p, "POST"
+	}
+	return "", ""
+}
+
+// dakaPost 调用新源台（奇营学习 qywk.top）接口。
+// 内部约定：返回 code=0 表示成功（由源台 code=1 转换而来），非 0 表示失败。
+// data 为请求体内容：多数接口直接作为 body，add/edit/poi 等需要包一层 {form: ...}。
 func dakaPost(urlEnd string, data gin.H, uid int64) gin.H {
 	if uid <= 0 {
 		return gin.H{"code": 1, "msg": "未登录"}
 	}
-	admin := dakaConf("daka_admin", "")
-	token := dakaConf("daka_token", "")
-	if admin == "" || token == "" || admin == "您的TaiShan账号" || token == "您的token" {
-		return gin.H{"code": 1, "msg": "源台未配置，请在系统设置中填写账号与Token"}
+	path, method := dakaActionPath(urlEnd)
+	if path == "" {
+		return gin.H{"code": 1, "msg": "未知操作: " + urlEnd}
 	}
-	payload := gin.H{
-		"admin":      admin,
-		"token":      token,
-		"ts_version": dakaConf("daka_ts_version", "260901"),
+
+	// 构造请求体：add/edit/poi/sourceOrder/showdoc/comment 需包一层 form
+	wrapped := data
+	switch urlEnd {
+	case "addOrder", "editOrder", "poi", "sourceOrder", "setWxPush", "commentList", "commentAdd":
+		wrapped = gin.H{"form": data}
 	}
-	for k, v := range data {
-		payload[k] = v
-	}
-	body, _ := json.Marshal(payload)
-	urls := dakaURLList()
+	body, _ := json.Marshal(wrapped)
 	client := &http.Client{Timeout: 120 * time.Second}
 
-	for i := 0; i < len(urls)*3; i++ {
-		url := urls[i/3] + urlEnd
-		req, err := http.NewRequest("POST", url, bytes.NewReader(body))
+	doRequest := func(token string) (gin.H, int, error) {
+		url := dakaBaseURL() + "/api/v1" + path
+		req, err := http.NewRequest(method, url, bytes.NewReader(body))
 		if err != nil {
-			continue
+			return nil, 0, err
 		}
 		req.Header.Set("Content-Type", "application/json;charset=UTF-8")
+		req.Header.Set("Authorization", "Bearer "+token)
 		resp, err := client.Do(req)
 		if err != nil {
-			dakaWlog(uid, "TaiShan-网络异常", safeURL(url), 0)
-			continue
+			return nil, 0, err
 		}
+		defer resp.Body.Close()
 		respBody, _ := io.ReadAll(resp.Body)
-		resp.Body.Close()
-		if len(respBody) > 0 {
-			var decoded gin.H
-			if json.Unmarshal(respBody, &decoded) == nil {
-				return decoded
+		status := resp.StatusCode
+		var decoded gin.H
+		if json.Unmarshal(respBody, &decoded) != nil {
+			return nil, status, fmt.Errorf("响应解析失败: %s", string(respBody))
+		}
+		return decoded, status, nil
+	}
+
+	token, err := dakaGetToken(false)
+	if err != nil {
+		dakaWlog(uid, "源台-登录失败", err.Error(), 0)
+		return gin.H{"code": 1, "msg": err.Error()}
+	}
+	decoded, status, err := doRequest(token)
+	// 401/未登录类错误：强制重新登录后重试一次
+	if err != nil || status == http.StatusUnauthorized {
+		token2, err2 := dakaGetToken(true)
+		if err2 == nil {
+			if d2, st2, e2 := doRequest(token2); e2 == nil && st2 != http.StatusUnauthorized {
+				decoded, status, err = d2, st2, nil
 			}
 		}
-		dakaWlog(uid, "TaiShan-网络异常", safeURL(url), 0)
 	}
-	// addOrder 网络异常回查
-	if strings.Contains(urlEnd, "addOrder") {
-		dakaWlog(uid, "TaiShan-下单网络异常回查", fmt.Sprintf("%v %v", data["platform"], data["phone"]), 0)
-		for i := 0; i < 3; i++ {
-			if i > 0 {
-				time.Sleep(time.Second)
-			}
-			sel := dakaPost("selectOrderById", data, uid)
-			if code, _ := sel["code"].(float64); code == 0 {
-				if arr, ok := sel["data"].([]interface{}); ok && len(arr) == 1 {
-					row, _ := arr[0].(map[string]interface{})
-					ct, _ := row["createTime"].(string)
-					if ctT, err := time.ParseInLocation("2006-01-02 15:04:05", ct, time.Local); err == nil {
-						diff := math.Abs(time.Since(ctT).Seconds())
-						if diff <= 300 {
-							dakaWlog(uid, "TaiShan-下单网络异常判定成功", fmt.Sprintf("%v %v 时间差%.0f秒", data["platform"], data["phone"], diff), 0)
-							return gin.H{"code": 0, "msg": "网络异常，判定为添加成功", "selectOrderById": sel}
+	if err != nil {
+		dakaWlog(uid, "源台-网络异常", urlEnd+" "+err.Error(), 0)
+		return gin.H{"code": 1, "msg": "网络异常，源台无法连接，请反馈给管理员"}
+	}
+
+	// 源台成功码为 1，转换为内部约定的 0
+	code := toFloat(decoded["code"])
+	if code == 1 {
+		converted := gin.H{"code": 0, "msg": decoded["msg"]}
+		if v, ok := decoded["data"]; ok {
+			converted["data"] = v
+		}
+
+		// addOrder 成功：源台 /sxdk/add 不返回新单 id，需回查 /sxdk/list。
+		// 注意源台 list 会忽略 phone/platform 等过滤参数、返回当前账号全量订单，
+		// 因此这里在本地按 phone+platform 过滤，并取 id 最大的一条作为刚下的单。
+		if urlEnd == "addOrder" {
+			sel := dakaPost("selectOrderById", gin.H{}, uid)
+			matched := []interface{}{}
+			if sc := toFloat(sel["code"]); sc == 0 {
+				if arr, ok := sel["data"].([]interface{}); ok {
+					for _, it := range arr {
+						row := dakaAsMap(it)
+						if row == nil {
+							continue
+						}
+						if toStr(row["phone"]) == toStr(data["phone"]) && toStr(row["platform"]) == toStr(data["platform"]) {
+							matched = append(matched, it)
 						}
 					}
+					sort.SliceStable(matched, func(i, j int) bool {
+						return toFloat(dakaAsMap(matched[i])["id"]) > toFloat(dakaAsMap(matched[j])["id"])
+					})
 				}
 			}
+			converted["selectOrderById"] = gin.H{"code": 0, "data": matched}
 		}
-		dakaWlog(uid, "TaiShan-下单网络异常判定失败", fmt.Sprintf("%v %v 回查未命中", data["platform"], data["phone"]), 0)
-		return gin.H{"code": 1, "msg": "添加订单网络异常，下单失败"}
+		return converted
 	}
-	return gin.H{"code": 1, "msg": "网络异常，源台无法连接，请反馈给管理员"}
+	// 失败：透传源台 msg/data，保持 code 非 0
+	fail := gin.H{"code": 1, "msg": decoded["msg"]}
+	if v, ok := decoded["data"]; ok {
+		fail["data"] = v
+	}
+	return fail
 }
 
 func safeURL(url string) string {
@@ -363,7 +490,10 @@ func dakaAddOrder(form gin.H, user model.User) gin.H {
 	phone := toStr(formD["phone"])
 	password := toStr(formD["password"])
 	name := toStr(formD["name"])
+	gwName := toStr(formD["gwName"])
 	address := toStr(formD["address"])
+	lng := toStr(formD["lng"])
+	lat := toStr(formD["lat"])
 	checkTime := toStr(formD["check_time"])
 	upCheckTime := toStr(formD["up_check_time"])
 	downCheckTime := toStr(formD["down_check_time"])
@@ -373,6 +503,43 @@ func dakaAddOrder(form gin.H, user model.User) gin.H {
 	weekPaper := toInt(formD["week_paper"])
 	monthPaper := toInt(formD["month_paper"])
 	runType := toInt(formD["runType"])
+	// 新源台下单必填的地区信息（由“获取信息”回填）
+	addressOld := toStr(formD["addressOld"])
+	country := toStr(formD["country"])
+	province := toStr(formD["province"])
+	city := toStr(formD["city"])
+	adcode := toStr(formD["adcode"])
+	// 报告配置：周报提交周(1-7)、月报提交日、字数限制 JSON
+	weekPaperSubmitWeek := toInt(formD["weekPaperSubmitWeek"])
+	if weekPaperSubmitWeek == 0 {
+		weekPaperSubmitWeek = 7
+	}
+	monthPaperSubmitMonth := toInt(formD["monthPaperSubmitMonth"])
+	// 遵循法定节假日：源台 1=遵循 2=不遵循，默认不遵循
+	holiday := toInt(formD["holiday"])
+	if holiday != 1 {
+		holiday = 2
+	}
+	paperNumSetting := toStr(formD["paperNumSetting"])
+	if strings.TrimSpace(paperNumSetting) == "" {
+		paperNumSetting = `{"day":{"minSize":0,"maxSize":0},"week":{"minSize":0,"maxSize":0},"month":{"minSize":0,"maxSize":0},"summary":{"minSize":0,"maxSize":0}}`
+	}
+
+	// 新源台必填校验要求经纬度；缺失时给出明确提示
+	if strings.TrimSpace(lng) == "" || strings.TrimSpace(lat) == "" {
+		return gin.H{"code": 1, "msg": "请先获取信息以补全经纬度"}
+	}
+	// 地区信息也是源台必填，缺失时引导用户重新获取信息
+	if strings.TrimSpace(addressOld) == "" || strings.TrimSpace(country) == "" || strings.TrimSpace(province) == "" || strings.TrimSpace(city) == "" || strings.TrimSpace(adcode) == "" {
+		return gin.H{"code": 1, "msg": "请先点击\"获取信息\"补全地区信息"}
+	}
+	// 当前前端开关用 0/1，新源台日报/周报/月报约定为 1=开启 2=关闭，这里做归一化
+	paperFlag := func(v int) int {
+		if v > 0 {
+			return 1
+		}
+		return 2
+	}
 
 	day := dakaCalcDays(time.Now(), endTime, checkWeek)
 	bei := 1
@@ -397,23 +564,29 @@ func dakaAddOrder(form gin.H, user model.User) gin.H {
 	}
 	res := dakaPost("addOrder", gin.H{
 		"platform": platform, "phone": phone, "password": password, "name": name,
-		"address": address, "check_time": checkTime, "up_check_time": upCheckTime,
+		"gwName": gwName, "address": address, "addressOld": addressOld,
+		"country": country, "province": province, "city": city, "adcode": adcode,
+		"lng": lng, "lat": lat,
+		"check_time": checkTime, "up_check_time": upCheckTime,
 		"down_check_time": downCheckTime, "check_week": checkWeek, "end_time": endTime,
-		"day_paper": dayPaper, "week_paper": weekPaper, "month_paper": monthPaper,
+		"day_paper": paperFlag(dayPaper), "week_paper": paperFlag(weekPaper), "month_paper": paperFlag(monthPaper),
+		"weekPaperSubmitWeek": weekPaperSubmitWeek - 1, "monthPaperSubmitMonth": monthPaperSubmitMonth,
+		"holiday": holiday, "randomLocation": 2, "paperNumSetting": paperNumSetting,
 		"runType": runType,
 	}, uid)
-	if code, _ := res["code"].(float64); code != 0 {
+	if code := toFloat(res["code"]); code != 0 {
 		return res
 	}
 	sel := dakaAsMap(res["selectOrderById"])
 	var upID int64
-	if arr, ok := sel["data"].([]interface{}); ok && len(arr) == 1 {
+	if arr, ok := sel["data"].([]interface{}); ok && len(arr) >= 1 {
+		// 回查结果已按 id 倒序，取首条即刚下的单
 		if row0 := dakaAsMap(arr[0]); row0 != nil {
 			upID = int64(toFloat(row0["id"]))
 		}
 	}
 	if upID <= 0 {
-		return gin.H{"code": 1, "msg": "下单失败，请联系管理员"}
+		return gin.H{"code": 1, "msg": "下单失败，源台未返回订单编号，请联系管理员"}
 	}
 	if upCheckTime == "" {
 		upCheckTime = checkTime
@@ -426,9 +599,12 @@ func dakaAddOrder(form gin.H, user model.User) gin.H {
 	now := time.Now()
 	nw := model.SxdkOrder{
 		SxdkID: upID, UID: uid, Platform: platform, Phone: phone, Password: password,
-		Code: 1, WxPush: string(wxpushJSON), Name: name, Address: address,
-		UpCheckTime: upCheckTime, DownCheck: downCheckTime, CheckWeek: checkWeek,
-		EndTime: endTime, DayPaper: dayPaper, WeekPaper: weekPaper, MonthPaper: monthPaper,
+		Code: 1, WxPush: string(wxpushJSON), Name: name, GwName: gwName, Address: address,
+		AddressOld: addressOld, Country: country, Province: province, City: city, Adcode: adcode,
+		Lng: lng, Lat: lat, UpCheckTime: upCheckTime, DownCheck: downCheckTime, CheckWeek: checkWeek,
+		EndTime: endTime, DayPaper: dayPaper, WeekPaper: weekPaper, MonthPaper: monthPaper, RunType: runType,
+		WeekPaperSubmitWeek: weekPaperSubmitWeek, MonthPaperSubmitMonth: monthPaperSubmitMonth, PaperNumSetting: paperNumSetting,
+		Holiday:    holiday,
 		CreateTime: now.Format("2006-01-02 15:04:05"), UpdateTime: now.Format("2006-01-02 15:04:05"),
 	}
 	if err := database.DB.Create(&nw).Error; err != nil {
@@ -453,7 +629,7 @@ func dakaDeleteOrder(form gin.H, user model.User) gin.H {
 		return gin.H{"code": 1, "msg": "您无此订单"}
 	}
 	res := dakaPost("deleteOrder", gin.H{"id": o.SxdkID, "platform": o.Platform, "check_week": o.CheckWeek, "end_time": o.EndTime, "wxpush": o.WxPush}, uid)
-	if code, _ := res["code"].(float64); code != 0 {
+	if code := toFloat(res["code"]); code != 0 {
 		msg, _ := res["msg"].(string)
 		dakaWlog(uid, "TaiShan-删单失败", fmt.Sprintf("本台id：%d 原因：%s", id, msg), 0)
 		return gin.H{"code": 1, "msg": "删除失败，请联系管理员"}
@@ -487,7 +663,7 @@ func dakaDeleteOrder(form gin.H, user model.User) gin.H {
 
 func dakaHandle(c *gin.Context, act string, form gin.H, user model.User) {
 	uid := user.UID
-	s := func(k string) string { v, _ := form[k].(string); return strings.TrimSpace(v) }
+	s := func(k string) string { return strings.TrimSpace(toStr(form[k])) }
 
 	switch act {
 	case "price":
@@ -507,9 +683,22 @@ func dakaHandle(c *gin.Context, act string, form gin.H, user model.User) {
 	case "add":
 		c.JSON(http.StatusOK, dakaAddOrder(form, user))
 	case "searchPhoneInfo":
-		res := dakaPost("searchPhoneInfo", gin.H{
-			"platform": s("platform"), "phone": s("phone"), "password": s("password"),
-		}, uid)
+		// 源台 search-phone 接收整个表单；runType 决定运行方式：
+		//   1=抓包（需先远程抓包）2=账密1号（无需抓包）3=绑微1号（需先绑定微信）。
+		// 必须透传 runType，否则源台按默认抓包处理，报"未进行远程抓包，请先抓包"。
+		sp := gin.H{}
+		for k, v := range form {
+			sp[k] = v
+		}
+		sp["platform"] = s("platform")
+		sp["phone"] = s("phone")
+		sp["password"] = s("password")
+		rt := toInt(form["runType"])
+		if rt == 0 {
+			rt = 2 // 默认账密1号（无需抓包）
+		}
+		sp["runType"] = rt
+		res := dakaPost("searchPhoneInfo", sp, uid)
 		c.JSON(http.StatusOK, res)
 	case "del":
 		c.JSON(http.StatusOK, dakaDeleteOrder(form, user))
@@ -520,7 +709,7 @@ func dakaHandle(c *gin.Context, act string, form gin.H, user model.User) {
 			c.JSON(http.StatusOK, gin.H{"code": 1, "msg": "您无此订单"})
 			return
 		}
-		c.JSON(http.StatusOK, dakaPost("getLog", gin.H{"phone": o.Phone, "platform": o.Platform}, uid))
+		c.JSON(http.StatusOK, dakaPost("getLog", gin.H{"id": o.SxdkID}, uid))
 	case "nowCheck":
 		id := parseInt64(s("id"))
 		platform := s("platform")
@@ -539,7 +728,7 @@ func dakaHandle(c *gin.Context, act string, form gin.H, user model.User) {
 			return
 		}
 		res := dakaPost("nowCheck", gin.H{"id": o.SxdkID, "platform": o.Platform}, uid)
-		if code, _ := res["code"].(float64); code == 0 {
+		if code := toFloat(res["code"]); code == 0 {
 			database.DB.Model(&user).Update("money", user.Money-money)
 			dakaWlog(uid, "TaiShan-立即打卡成功", fmt.Sprintf("本台id：%d 平台：%s 对接id：%d 扣除%.2f", id, platform, o.SxdkID, money), -money)
 		} else {
@@ -557,8 +746,8 @@ func dakaHandle(c *gin.Context, act string, form gin.H, user model.User) {
 			c.JSON(http.StatusOK, gin.H{"code": 1, "msg": "您无此订单"})
 			return
 		}
-		res := dakaPost("buPapers", gin.H{"id": o.SxdkID, "platform": o.Platform, "startTime": startTime, "endTime": endTime, "type": levelName}, uid)
-		if code, _ := res["code"].(float64); code == 0 {
+		res := dakaPost("buPapers", gin.H{"id": o.SxdkID, "phone": o.Phone, "platform": o.Platform, "startTime": startTime, "endTime": endTime, "levelName": levelName}, uid)
+		if code := toFloat(res["code"]); code == 0 {
 			dakaWlog(uid, "TaiShan-补报告成功", fmt.Sprintf("本台id：%d 类型：%s 区间：%s-%s", id, levelName, startTime, endTime), 0)
 		} else {
 			msg, _ := res["msg"].(string)
@@ -567,16 +756,16 @@ func dakaHandle(c *gin.Context, act string, form gin.H, user model.User) {
 		c.JSON(http.StatusOK, res)
 	case "changeCheckCode":
 		id := parseInt64(s("id"))
-		code := s("code")
+		code := toInt(form["code"])
 		o, ok := dakaOwnOrder(uid, id)
 		if !ok {
 			c.JSON(http.StatusOK, gin.H{"code": 1, "msg": "您无此订单"})
 			return
 		}
 		res := dakaPost("setCheckCode", gin.H{"id": o.SxdkID, "platform": o.Platform, "code": code}, uid)
-		if codef, _ := res["code"].(float64); codef == 0 {
-			database.DB.Model(&o).Update("code", atoiSafeInt(code))
-			dakaWlog(uid, "TaiShan-改状态成功", fmt.Sprintf("本台id：%d code：%s", id, code), 0)
+		if codef := toFloat(res["code"]); codef == 0 {
+			database.DB.Model(&o).Update("code", code)
+			dakaWlog(uid, "TaiShan-改状态成功", fmt.Sprintf("本台id：%d code：%d", id, code), 0)
 		} else {
 			msg, _ := res["msg"].(string)
 			dakaWlog(uid, "TaiShan-改状态失败", fmt.Sprintf("本台id：%d 原因：%s", id, msg), 0)
@@ -584,15 +773,15 @@ func dakaHandle(c *gin.Context, act string, form gin.H, user model.User) {
 		c.JSON(http.StatusOK, res)
 	case "changeHolidayCode":
 		id := parseInt64(s("id"))
-		code := s("code")
+		code := toInt(form["code"])
 		o, ok := dakaOwnOrder(uid, id)
 		if !ok {
 			c.JSON(http.StatusOK, gin.H{"code": 1, "msg": "您无此订单"})
 			return
 		}
 		res := dakaPost("setHolidayCode", gin.H{"id": o.SxdkID, "platform": o.Platform, "code": code}, uid)
-		if codef, _ := res["code"].(float64); codef == 0 {
-			dakaWlog(uid, "TaiShan-改节假日成功", fmt.Sprintf("本台id：%d code：%s", id, code), 0)
+		if codef := toFloat(res["code"]); codef == 0 {
+			dakaWlog(uid, "TaiShan-改节假日成功", fmt.Sprintf("本台id：%d code：%d", id, code), 0)
 		} else {
 			msg, _ := res["msg"].(string)
 			dakaWlog(uid, "TaiShan-改节假日失败", fmt.Sprintf("本台id：%d 原因：%s", id, msg), 0)
@@ -605,7 +794,87 @@ func dakaHandle(c *gin.Context, act string, form gin.H, user model.User) {
 			c.JSON(http.StatusOK, gin.H{"code": 1, "msg": "您无此订单"})
 			return
 		}
-		c.JSON(http.StatusOK, dakaPost("getWxPush", gin.H{"phone": o.Phone, "platform": o.Platform}, uid))
+		c.JSON(http.StatusOK, dakaPost("getWxPush", gin.H{"id": o.SxdkID}, uid))
+	case "setWxPush":
+		// 保存微信推送地址（源台 /sxdk/showdoc，form 包装由 dakaPost 处理）
+		id := parseInt64(s("id"))
+		wxpush := strings.TrimSpace(s("wxpush"))
+		o, ok := dakaOwnOrder(uid, id)
+		if !ok {
+			c.JSON(http.StatusOK, gin.H{"code": 1, "msg": "您无此订单"})
+			return
+		}
+		res := dakaPost("setWxPush", gin.H{"id": o.SxdkID, "wxpush": wxpush}, uid)
+		if code := toFloat(res["code"]); code == 0 {
+			wx := dakaProcessWxpush(o.WxPush)
+			wx["wxpush"] = wxpush
+			if wxJSON, err := json.Marshal(wx); err == nil {
+				database.DB.Model(&o).Update("wxpush", string(wxJSON))
+			}
+		}
+		c.JSON(http.StatusOK, res)
+	case "bindWx":
+		// 升级绑微（仅校友帮账密方式可用）：源台 /sxdk/bind-wx {id}
+		id := parseInt64(s("id"))
+		o, ok := dakaOwnOrder(uid, id)
+		if !ok {
+			c.JSON(http.StatusOK, gin.H{"code": 1, "msg": "您无此订单"})
+			return
+		}
+		if o.Platform != "xyb" || o.RunType != 2 {
+			c.JSON(http.StatusOK, gin.H{"code": 1, "msg": "仅校友帮账密方式订单可升级绑微"})
+			return
+		}
+		res := dakaPost("bindWx", gin.H{"id": o.SxdkID}, uid)
+		if code := toFloat(res["code"]); code != 0 {
+			msg, _ := res["msg"].(string)
+			dakaWlog(uid, "源台-升级绑微失败", fmt.Sprintf("本台id：%d 原因：%s", id, msg), 0)
+		} else {
+			// 升级绑微成功：同步本地为绑微1号(runType=3)，后续改单按 5 倍单价计费
+			updates := map[string]interface{}{"runType": 3}
+			wx := dakaProcessWxpush(o.WxPush)
+			wx["runType"] = 3
+			if wxJSON, err := json.Marshal(wx); err == nil {
+				updates["wxpush"] = string(wxJSON)
+			}
+			database.DB.Model(&o).Updates(updates)
+		}
+		c.JSON(http.StatusOK, res)
+	case "asyncTask":
+		// 补卡/报告记录：源台 /sxdk/async-task {id}
+		id := parseInt64(s("id"))
+		o, ok := dakaOwnOrder(uid, id)
+		if !ok {
+			c.JSON(http.StatusOK, gin.H{"code": 1, "msg": "您无此订单"})
+			return
+		}
+		c.JSON(http.StatusOK, dakaPost("asyncTask", gin.H{"id": o.SxdkID}, uid))
+	case "commentList":
+		// 问题反馈列表：源台 /sxdk/comment/list {form:{id}}
+		id := parseInt64(s("id"))
+		o, ok := dakaOwnOrder(uid, id)
+		if !ok {
+			c.JSON(http.StatusOK, gin.H{"code": 1, "msg": "您无此订单"})
+			return
+		}
+		c.JSON(http.StatusOK, dakaPost("commentList", gin.H{"id": o.SxdkID}, uid))
+	case "commentAdd":
+		// 提交问题反馈：源台 /sxdk/comment/add {form:{id,phone,platform,question}}
+		id := parseInt64(s("id"))
+		question := strings.TrimSpace(s("question"))
+		if question == "" {
+			c.JSON(http.StatusOK, gin.H{"code": 1, "msg": "请填写反馈内容"})
+			return
+		}
+		o, ok := dakaOwnOrder(uid, id)
+		if !ok {
+			c.JSON(http.StatusOK, gin.H{"code": 1, "msg": "您无此订单"})
+			return
+		}
+		res := dakaPost("commentAdd", gin.H{
+			"id": o.SxdkID, "phone": o.Phone, "platform": o.Platform, "question": question,
+		}, uid)
+		c.JSON(http.StatusOK, res)
 	case "querySourceOrder":
 		id := parseInt64(s("id"))
 		o, ok := dakaOwnOrder(uid, id)
@@ -613,16 +882,12 @@ func dakaHandle(c *gin.Context, act string, form gin.H, user model.User) {
 			c.JSON(http.StatusOK, gin.H{"code": 1, "msg": "您无此订单"})
 			return
 		}
-		res := dakaPost("selectOrderById", gin.H{"id": o.SxdkID, "platform": o.Platform, "phone": o.Phone}, uid)
-		if code, _ := res["code"].(float64); code != 0 {
+		res := dakaPost("sourceOrder", gin.H{"id": o.SxdkID}, uid)
+		if code := toFloat(res["code"]); code != 0 {
 			c.JSON(http.StatusOK, gin.H{"code": 1, "msg": "订单不存在，请联系管理员"})
 			return
 		}
-		if arr, ok := res["data"].([]interface{}); ok && len(arr) == 1 {
-			c.JSON(http.StatusOK, gin.H{"code": 0, "data": arr[0]})
-			return
-		}
-		c.JSON(http.StatusOK, gin.H{"code": 1, "msg": "订单不存在，请联系管理员"})
+		c.JSON(http.StatusOK, gin.H{"code": 0, "data": res["data"]})
 	case "edit":
 		formD := gin.H{}
 		if f, ok := form["form"].(map[string]interface{}); ok {
@@ -686,8 +951,45 @@ func dakaHandle(c *gin.Context, act string, form gin.H, user model.User) {
 			return
 		}
 		formD["id"] = o.SxdkID
+		// 报告开关 0/1 -> 新源台 1=开启 2=关闭
+		pf := func(v interface{}) int {
+			if toInt(v) > 0 {
+				return 1
+			}
+			return 2
+		}
+		formD["day_paper"] = pf(formD["day_paper"])
+		formD["week_paper"] = pf(formD["week_paper"])
+		formD["month_paper"] = pf(formD["month_paper"])
+		// 周报提交周：前端 1-7 -> 源台 0-6
+		ws := toInt(formD["weekPaperSubmitWeek"])
+		if ws == 0 {
+			ws = 7
+		}
+		formD["weekPaperSubmitWeek"] = ws - 1
+		// 源台改单同样要求地区与报告配置字段，缺失时用本地订单已有值兜底
+		for k, fallback := range map[string]string{
+			"addressOld": o.AddressOld, "country": o.Country, "province": o.Province,
+			"city": o.City, "adcode": o.Adcode, "paperNumSetting": o.PaperNumSetting,
+		} {
+			if strings.TrimSpace(toStr(formD[k])) == "" && fallback != "" {
+				formD[k] = fallback
+			}
+		}
+		// holiday 规范化：前端未传时用本地值，最终只保留 1/2
+		eh := toInt(formD["holiday"])
+		if eh == 0 {
+			eh = o.Holiday
+		}
+		if eh != 1 {
+			eh = 2
+		}
+		formD["holiday"] = eh
+		if strings.TrimSpace(toStr(formD["paperNumSetting"])) == "" {
+			formD["paperNumSetting"] = `{"day":{"minSize":0,"maxSize":0},"week":{"minSize":0,"maxSize":0},"month":{"minSize":0,"maxSize":0},"summary":{"minSize":0,"maxSize":0}}`
+		}
 		res := dakaPost("editOrder", formD, uid)
-		if code, _ := res["code"].(float64); code != 0 {
+		if code := toFloat(res["code"]); code != 0 {
 			msg, _ := res["msg"].(string)
 			dakaWlog(uid, "TaiShan-改单失败", fmt.Sprintf("本台id：%d 对接id：%d 原因：%s", id, o.SxdkID, msg), 0)
 			c.JSON(http.StatusOK, res)
@@ -704,9 +1006,13 @@ func dakaHandle(c *gin.Context, act string, form gin.H, user model.User) {
 		nowStrV := now.Format("2006-01-02 15:04:05")
 		database.DB.Model(&o).Updates(map[string]interface{}{
 			"password": password, "name": name, "address": address,
+			"addressOld": toStr(formD["addressOld"]), "country": toStr(formD["country"]),
+			"province": toStr(formD["province"]), "city": toStr(formD["city"]), "adcode": toStr(formD["adcode"]),
 			"up_check_time": upCheckTime, "down_check_time": downCheckTime,
 			"check_week": checkWeek, "end_time": endTime, "wxpush": string(wxJSON),
 			"day_paper": dayPaper, "week_paper": weekPaper, "month_paper": monthPaper,
+			"weekPaperSubmitWeek": ws, "monthPaperSubmitMonth": toInt(formD["monthPaperSubmitMonth"]),
+			"paperNumSetting": toStr(formD["paperNumSetting"]), "holiday": eh,
 			"updateTime": nowStrV,
 		})
 		database.DB.Model(&user).Update("money", user.Money-money)
@@ -732,7 +1038,7 @@ func dakaHandle(c *gin.Context, act string, form gin.H, user model.User) {
 	case "get_userrow":
 		if uid == 1 {
 			res := dakaPost("get_userrow", gin.H{}, uid)
-			if code, _ := res["code"].(float64); code == 0 {
+			if code := toFloat(res["code"]); code == 0 {
 				c.JSON(http.StatusOK, gin.H{"code": 0, "data": res["data"]})
 				return
 			}
@@ -743,7 +1049,7 @@ func dakaHandle(c *gin.Context, act string, form gin.H, user model.User) {
 	case "yunOrder":
 		if uid == 1 {
 			res := dakaPost("yunOrder", gin.H{}, uid)
-			if code, _ := res["code"].(float64); code == 0 {
+			if code := toFloat(res["code"]); code == 0 {
 				fixNum := 0
 				if arr, ok := res["data"].([]interface{}); ok {
 					for _, it := range arr {

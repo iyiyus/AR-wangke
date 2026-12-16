@@ -226,7 +226,15 @@ type SxdkOrder struct {
 	Code        int    `gorm:"column:code" json:"code"`
 	WxPush      string `gorm:"column:wxpush" json:"wxpush"`
 	Name        string `gorm:"column:name" json:"name"`
+	GwName      string `gorm:"column:gwName" json:"gwName"`
 	Address     string `gorm:"column:address" json:"address"`
+	AddressOld  string `gorm:"column:addressOld" json:"addressOld"`
+	Country     string `gorm:"column:country" json:"country"`
+	Province    string `gorm:"column:province" json:"province"`
+	City        string `gorm:"column:city" json:"city"`
+	Adcode      string `gorm:"column:adcode" json:"adcode"`
+	Lng         string `gorm:"column:lng" json:"lng"`
+	Lat         string `gorm:"column:lat" json:"lat"`
 	UpCheckTime string `gorm:"column:up_check_time" json:"up_check_time"`
 	DownCheck   string `gorm:"column:down_check_time" json:"down_check_time"`
 	CheckWeek   string `gorm:"column:check_week" json:"check_week"`
@@ -234,6 +242,11 @@ type SxdkOrder struct {
 	DayPaper    int    `gorm:"column:day_paper" json:"day_paper"`
 	WeekPaper   int    `gorm:"column:week_paper" json:"week_paper"`
 	MonthPaper  int    `gorm:"column:month_paper" json:"month_paper"`
+	RunType     int    `gorm:"column:runType" json:"runType"`
+	WeekPaperSubmitWeek  int    `gorm:"column:weekPaperSubmitWeek" json:"weekPaperSubmitWeek"`
+	MonthPaperSubmitMonth int   `gorm:"column:monthPaperSubmitMonth" json:"monthPaperSubmitMonth"`
+	PaperNumSetting      string `gorm:"column:paperNumSetting" json:"paperNumSetting"`
+	Holiday              int    `gorm:"column:holiday" json:"holiday"`
 	CreateTime  string `gorm:"column:createTime" json:"createTime"`
 	UpdateTime  string `gorm:"column:updateTime" json:"updateTime"`
 }
